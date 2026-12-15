@@ -1,6 +1,6 @@
 [package]
 name = "nano-spool"
-version = "2.6.1"
+version = "2.6.2"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/nano-rs/spool"
@@ -9,6 +9,7 @@ publish = false
 description = "nano/spool: native OCSF 1.10.0 ingest front door, columnar storage engine, WAL, compactor, Tier-0 detections, OTLP, and Two-Gear Native-nPL (Rust + Embedded MIT DuckDB)"
 
 [dependencies]
+nano-budget = { path = "vendor/nano-budget" }
 # Embedded MIT DuckDB + zero-copy Arrow C Data Interface (re-exports arrow 5x/60)
 duckdb = { version = "1.20001.0", features = ["bundled", "vtab-arrow", "appender-arrow", "json", "parquet", "vscalar", "vscalar-arrow"] }
 # Native Pure-Rust Cold-Tier Parquet reader (T3.3 — matches workspace arrow 60.2.0, zero DuckDB spin-up)
@@ -64,7 +65,7 @@ rayon = "1.10"
 maxminddb = { version = "0.30", features = ["mmap"] }
 
 # Autonomous OCSF 1.10.0 CEGIS parser compiler & 5-Gate verifier (NAN-6021)
-ocsf-forge = { git = "https://github.com/nano-rs/etch.git", tag = "v2.6.1" }
+ocsf-forge = { git = "https://github.com/nano-rs/etch.git", tag = "v2.6.2" }
 # OTLP/HTTP protobuf decode (`application/x-protobuf`, NAN-6079; already vendored in workspace Cargo.lock)
 opentelemetry-proto = { version = "0.27", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "metrics"] }
 prost = "0.13"

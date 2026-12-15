@@ -2699,8 +2699,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nano-budget"
+version = "2.6.2"
+dependencies = [
+ "libc",
+ "tracing",
+]
+
+[[package]]
 name = "nano-spool"
-version = "2.6.1"
+version = "2.6.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2724,6 +2732,7 @@ dependencies = [
  "maxminddb",
  "memchr",
  "memmap2",
+ "nano-budget",
  "nom 8.0.0",
  "ocsf-forge",
  "opentelemetry-proto",
@@ -2907,8 +2916,8 @@ dependencies = [
 
 [[package]]
 name = "ocsf-forge"
-version = "2.6.1"
-source = "git+https://github.com/nano-rs/etch.git?tag=v2.6.1#6ab258752caefef4d9ca805558d4f6ac00485cdd"
+version = "2.6.2"
+source = "git+https://github.com/nano-rs/etch.git?tag=v2.6.2#144579e59b408b59d980c7880014b6773290baf1"
 dependencies = [
  "anyhow",
  "async-trait",
