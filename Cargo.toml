@@ -1,6 +1,6 @@
 [package]
 name = "nano-spool"
-version = "2.6.2"
+version = "2.6.4"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/nano-rs/spool"
@@ -65,7 +65,7 @@ rayon = "1.10"
 maxminddb = { version = "0.30", features = ["mmap"] }
 
 # Autonomous OCSF 1.10.0 CEGIS parser compiler & 5-Gate verifier (NAN-6021)
-ocsf-forge = { git = "https://github.com/nano-rs/etch.git", tag = "v2.6.2" }
+ocsf-forge = { git = "https://github.com/nano-rs/etch.git", tag = "v2.6.4" }
 # OTLP/HTTP protobuf decode (`application/x-protobuf`, NAN-6079; already vendored in workspace Cargo.lock)
 opentelemetry-proto = { version = "0.27", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "metrics"] }
 prost = "0.13"

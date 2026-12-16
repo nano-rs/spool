@@ -2700,7 +2700,7 @@ dependencies = [
 
 [[package]]
 name = "nano-budget"
-version = "2.6.2"
+version = "2.6.4"
 dependencies = [
  "libc",
  "tracing",
@@ -2708,7 +2708,7 @@ dependencies = [
 
 [[package]]
 name = "nano-spool"
-version = "2.6.2"
+version = "2.6.4"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2916,8 +2916,8 @@ dependencies = [
 
 [[package]]
 name = "ocsf-forge"
-version = "2.6.2"
-source = "git+https://github.com/nano-rs/etch.git?tag=v2.6.2#144579e59b408b59d980c7880014b6773290baf1"
+version = "2.6.4"
+source = "git+https://github.com/nano-rs/etch.git?tag=v2.6.4#7f07fb75cf6e70cb1f44101f2e87f72daecb359a"
 dependencies = [
  "anyhow",
  "async-trait",
