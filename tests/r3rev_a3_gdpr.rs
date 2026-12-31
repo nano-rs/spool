@@ -173,6 +173,12 @@ fn run_cases(cases: Vec<Case>) -> Vec<(String, bool, String)> {
         // residue is written in plain text, so compare against a de-escaped view as well.
         let survived = after.to_ascii_lowercase().contains(&c.residue.to_ascii_lowercase())
             || unescape_json_strings(&live_payloads(&coord, &tenant)).to_ascii_lowercase().contains(&c.residue.to_ascii_lowercase());
+        // NAN-6332: what stays is never silent.
+        assert!(
+            !survived || rep.unclear_segment_ids.contains(&format!("l1_case_{i}")),
+            "{}: left without being counted",
+            c.name
+        );
         out.push((c.name.to_string(), survived, after));
     }
     out
@@ -243,8 +249,19 @@ fn r3_bug_hash_matcher_misses_realistic_encodings_of_the_subject() {
     for (n, s, _) in &res {
         println!("  {s:5}  {n}");
     }
-    let survived: Vec<&String> = res.iter().filter(|r| r.1).map(|r| &r.0).collect();
-    assert!(survived.is_empty(), "subject survived in {} of {} encodings: {survived:?}", survived.len(), res.len());
+    // NAN-6332: text that has to be decoded or rewritten to show the subject is unclear. It stays
+    // and is counted (`run_cases` checks the count). `%40` is the one exception.
+    let survived: Vec<&str> = res.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
+    assert_eq!(
+        survived,
+        [
+            "JSON \\u0040 escape inside raw_data",
+            "non-ASCII uppercase (JÖRG vs jörg)",
+            "NFD vs NFC",
+            "IPv6 expanded vs compressed",
+            "name with double space",
+        ]
+    );
     // The documented boundary: listing the reordered form as a subject erases it.
     let reordered = run_cases(vec![Case { name: "name in other order, listed as its own subject", subject: "Doe, Jane",
         payload: json!({"message": "ticket for Doe, Jane opened"}), residue: "Doe, Jane" }]);
@@ -272,8 +289,9 @@ fn r3_ok_hash_matcher_handles_common_forms() {
     for (n, s, _) in &res {
         println!("  {s:5}  {n}");
     }
-    let survived: Vec<&String> = res.iter().filter(|r| r.1).map(|r| &r.0).collect();
-    assert!(survived.is_empty(), "survived: {survived:?}");
+    // NAN-6332: a zone ID or a backslash next to the name is unclear; both are counted.
+    let survived: Vec<&str> = res.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
+    assert_eq!(survived, ["IPv6 zone id", "DOMAIN\\user"]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -312,7 +330,8 @@ fn r3_bug_short_username_erasure_mangles_other_peoples_rows() {
 }
 
 /// Wave 6B (a3-6): the narrower boundary still erases `john` where it is the subject: the
-/// username field, a standalone token, `CORP\john`, and a sentence-ending `john.`.
+/// username field, a standalone token, and a sentence-ending `john.`. `CORP\john` is unclear since
+/// NAN-6332: it stays and is counted.
 #[test]
 fn w6b_short_username_still_matches_its_own_occurrences() {
     watchdog(120);
@@ -330,9 +349,11 @@ fn w6b_short_username_still_matches_its_own_occurrences() {
     write_seg(&coord, "l1_own", tenant, "l1", recs);
     let rep = LiveOcsfStore::purge_gdpr_erased_segments(&coord, &[api_rule(tenant, "john", GdprErasureMode::RedactFields)], 0).unwrap();
     assert!(rep.errors.is_empty(), "{:?}", rep.errors);
-    assert_eq!(rep.rows_redacted, 4, "every row naming john is redacted");
+    assert_eq!(rep.rows_redacted, 3, "every row certainly naming john is redacted");
+    assert_eq!(rep.rows_unclear, 1, "CORP\\john is counted");
     let after = serde_json::to_string(&live_payloads(&coord, tenant)).unwrap().to_ascii_lowercase();
-    assert!(!after.contains("john"), "{after}");
+    assert_eq!(after.matches("john").count(), 1, "{after}");
+    assert!(after.contains("corp\\\\john"), "{after}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -706,11 +727,13 @@ async fn astra_p0_05_gdpr_erasure_and_verify_include_legacy_empty_tenant_ids_def
         raw_wire_bytes: meta.raw_wire_bytes,
         source_type_ids: meta.source_type_ids.clone(),
         source_type_names: meta.source_type_names.clone(),
+        source_type_counts: std::collections::BTreeMap::new(),
         tenant_ids: Vec::new(),
         tier: CatalogTier::Hot,
         compaction_level: 1,
         created_at_ms: ts,
         tombstoned_at_ms: None,
+        flush_id: None,
     };
     catalog.register_segment(legacy_rec).await.unwrap();
 
@@ -1021,11 +1044,13 @@ async fn astra_p1_14_cold_partial_erasure_and_reparse_preserve_tenant_cold_key_c
             raw_wire_bytes: meta.raw_wire_bytes,
             source_type_ids: meta.source_type_ids.clone(),
             source_type_names: meta.source_type_names.clone(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["tenant-a".to_string()],
             tier: CatalogTier::Cold,
             compaction_level: 2,
             created_at_ms: ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         })
         .await
         .unwrap();
@@ -1147,11 +1172,13 @@ async fn astra_p1_14_cold_partial_erasure_and_reparse_preserve_tenant_cold_key_c
             raw_wire_bytes: rp_meta.raw_wire_bytes,
             source_type_ids: rp_meta.source_type_ids.clone(),
             source_type_names: rp_meta.source_type_names.clone(),
+            source_type_counts: std::collections::BTreeMap::new(),
             tenant_ids: vec!["tenant-a".to_string()],
             tier: CatalogTier::Cold,
             compaction_level: 2,
             created_at_ms: ts,
             tombstoned_at_ms: None,
+            flush_id: None,
         })
         .await
         .unwrap();

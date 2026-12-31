@@ -52,9 +52,10 @@ use crate::query::npl::{
     add_prevalence_required_columns, analyze_pure_meta_filter, bounded_rex_sed_replace,
     compile_cached_rex_regex, configured_gear1_max_groups, eval_compiled_op_ci_cidr,
     extract_rex_capture_names, is_pre_agg_prefix_stage, is_single_key_time_sort,
-    parse_and_optimize, source_type_hint_matches_names, split_prevalence_array_field, AggFunc,
+    parse_and_optimize, parse_eval_num, source_type_hint_matches_names,
+    split_prevalence_array_field, AggFunc,
     AggSpec, BinSpec, CiCompiledFilter, CiFilterNode, CiOp, CiStripeColumnView,
-    CiStripePreparedEval, ClassUidSet, EvalAggKind, EvalStringBudget, ExecutionGear,
+    CiStripePreparedEval, ClassUidSet, EvalAggKind, EvalExpr, EvalStringBudget, ExecutionGear,
     OptimizedNplPlan, PipeStage, PrevalenceStageCondition, PrevalenceStageOp,
     PrevalenceStageThreshold, PureMetaFilter, SortKey, TypedCellRef, GEAR1_MAX_TIME_TOPK_HEAD,
     GEAR1_MAX_TOPK_HEAD, GEAR1_REX_MAX_MATCHES, MAX_EVAL_ROW_GROWTH_BYTES,
@@ -69,6 +70,7 @@ use crate::storage::dremel::{
     JTYPE_JSON, PRIMITIVE_ELEM_LEAF, UNMAPPED_TAIL_COLUMN, UNMAPPED_TAIL_SPILLED_ROOT_KEY,
 };
 use aho_corasick::AhoCorasick;
+use crate::storage::clp_read::ClpColumn;
 use crate::storage::filter::StripeFilters;
 use crate::storage::live_store::{
     open_live_segment_batch_with_cancel, LiveSegment, OpenedLiveSegments,
@@ -77,9 +79,11 @@ use crate::storage::packfile::{CandidateStripe, PackfilePruneQuery, PackfileRead
 use crate::storage::reader::{
     configured_range_coalesce_max_span_bytes, configured_wave_column_coalesce_gap_bytes,
     PrefetchedStripeRanges, SegmentColumnPrefetchReq, SegmentReader, StripeColumnPrefetchReq,
+    TextChunk, DEFAULT_RANGE_COALESCE_GAP_BYTES, DEFAULT_RANGE_COALESCE_MAX_SPAN_BYTES,
 };
 use crate::storage::writer::{
-    ByteViewColumn, ColumnChunkMeta, ColumnCodec, SourceTypeRange, StripeDirectory,
+    decode_fsst_byte_view_append, ByteViewColumn, ColumnChunkMeta, ColumnCodec, SourceTypeRange,
+    StripeDirectory,
 };
 use crate::types::{
     canonical_public_ip, decode_uuidv8, extract_registered_domain,
@@ -496,6 +500,203 @@ fn stripe_single_source_type<'a>(
     None
 }
 
+#[inline]
+fn stripe_has_string_metadata_log_source(s_dir: &StripeDirectory) -> bool {
+    s_dir.columns.get("metadata.log_source").is_some_and(|m| {
+        m.dtype == ColumnDtype::String && !m.is_polymorphic && m.null_count == Some(0)
+    })
+}
+
+/// Resolve `(source_type_name, authorized_row_count)` pairs purely from `SegmentReader` +
+/// `StripeDirectory` headers with ZERO column decompression:
+/// - Single-source stripe (`stripe_single_source_type`): works even with arbitrary `task.active_rows`
+///   and `min/max(event_time_ms)` (when `task.active_rows.is_none()`).
+/// - Multi-source stripe (`s_dir.id_ranges` sorted, disjoint, covering `0..s_dir.row_count`): works
+///   for count-only queries (both `task.active_rows.is_none()` and strictly sorted
+///   `task.active_rows` via O(log N) `partition_point`) when every authorized non-zero `st_id` has
+///   a non-empty name and no quarantine `st_id == 0` rows appear.
+/// - When `require_metadata_log_source` is `true`, strictly requires `s_dir` to have a
+///   non-polymorphic UTF-8 `metadata.log_source` column with `null_count == Some(0)` (failing
+///   closed on legacy `null_count: None` stripes, missing columns, or schema-drifted stripes).
+fn stripe_header_source_counts<'a>(
+    seg: &'a SegmentReader,
+    s_dir: &StripeDirectory,
+    task: &StripeTask,
+    rbac: &RbacScope,
+    require_metadata_log_source: bool,
+    needs_time_extrema: bool,
+    eval_count: usize,
+) -> Option<Vec<(&'a str, u64)>> {
+    if require_metadata_log_source && !stripe_has_string_metadata_log_source(s_dir) {
+        return None;
+    }
+    if let Some(single_src) = stripe_single_source_type(seg, s_dir) {
+        return Some(vec![(single_src, eval_count as u64)]);
+    }
+    if needs_time_extrema || s_dir.id_ranges.is_empty() {
+        return None;
+    }
+    let mut prev_end = 0u32;
+    let mut range_total = 0u64;
+    for &(_, start, end, _, _) in &s_dir.id_ranges {
+        if start > end || start < prev_end || end > s_dir.row_count {
+            return None;
+        }
+        prev_end = end;
+        range_total = range_total.saturating_add((end - start) as u64);
+    }
+    if range_total != s_dir.row_count as u64 {
+        return None;
+    }
+    if let Some(ref active) = task.active_rows {
+        if !active.windows(2).all(|w| w[0] < w[1]) {
+            return None;
+        }
+    }
+    let resolve_name = |st_id: u16| -> Option<&'a str> {
+        if st_id == 0 {
+            return None;
+        }
+        if let Some(name) = seg.meta().source_type_names.get(&st_id) {
+            if !name.is_empty() {
+                return Some(name.as_str());
+            }
+        }
+        seg.source_type_ranges()
+            .iter()
+            .find(|r| r.source_type_id == st_id && !r.source_type.is_empty())
+            .map(|r| r.source_type.as_str())
+    };
+    let mut out = Vec::with_capacity(s_dir.id_ranges.len());
+    let mut accounted = 0u64;
+    for &(st_id, start, end, _, _) in &s_dir.id_ranges {
+        let cnt = match task.active_rows.as_deref() {
+            None => end.saturating_sub(start) as u64,
+            Some(active) => {
+                let lo = active.partition_point(|&r| r < start);
+                let hi = active.partition_point(|&r| r < end);
+                (hi.saturating_sub(lo)) as u64
+            }
+        };
+        if cnt == 0 {
+            continue;
+        }
+        if !rbac.allows(st_id) {
+            return None;
+        }
+        let name = resolve_name(st_id)?;
+        accounted = accounted.saturating_add(cnt);
+        out.push((name, cnt));
+    }
+    if accounted != eval_count as u64 {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_non_empty_field_predicate(expr: &FilterExpr, target_field: &str) -> bool {
+    match expr {
+        FilterExpr::Compare {
+            field,
+            op: crate::types::CmpOp::Neq,
+            value,
+        } if field == target_field && value.is_empty() => true,
+        FilterExpr::Not(inner) => matches!(
+            inner.as_ref(),
+            FilterExpr::Compare {
+                field,
+                op: crate::types::CmpOp::Eq,
+                value,
+            } if field == target_field && value.is_empty()
+        ),
+        _ => false,
+    }
+}
+
+/// Verify that a stripe is safe for the fused wave-prefetched single-pass `<pure_meta> AND
+/// (<col> != "") | stats count() by <col>` fast path (`NAN-6193`):
+/// - remainder pure-meta predicate is proven true across the stripe,
+/// - filter does not require JSON/parent-struct evaluation,
+/// - `key_field` is a true scalar leaf (not an array-of-structs path or parent struct prefix).
+#[inline]
+fn can_use_fused_non_empty_single_str_stripe(
+    key_field: &str,
+    rem_filter: &FilterExpr,
+    rem_pmf: &PureMetaFilter,
+    compiled: &CiCompiledFilter,
+    seg: &SegmentReader,
+    s_dir: &StripeDirectory,
+    task: &StripeTask,
+) -> bool {
+    if !scan_filter_proven_true(rem_filter, Some(rem_pmf), seg, s_dir, task) {
+        return false;
+    }
+    if ci_node_needs_json_eval(&compiled.root, s_dir, segment_may_have_spilled_root(seg)) {
+        return false;
+    }
+    if s_dir.arrays.keys().any(|a| {
+        key_field == a
+            || key_field
+                .strip_prefix(a.as_str())
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+    }) {
+        return false;
+    }
+    if s_dir.columns.keys().any(|c| {
+        c.strip_prefix(key_field)
+            .is_some_and(|rest| rest.starts_with('.'))
+    }) {
+        return false;
+    }
+    true
+}
+
+/// Split `scan_filter` into `(remainder_filter, remainder_pure_meta)` when `scan_filter` is
+/// equivalent to `<pure_meta_filter> AND (<target_field> != "")` (or bare `<target_field> != ""`).
+fn split_pure_meta_and_non_empty_field(
+    expr: &FilterExpr,
+    target_field: &str,
+) -> Option<(FilterExpr, PureMetaFilter)> {
+    if target_field.is_empty()
+        || system_col_for_logical(target_field).is_some()
+        || target_field == "metadata.uid"
+        || target_field.contains("[]")
+    {
+        return None;
+    }
+    fn flatten_and<'a>(e: &'a FilterExpr, out: &mut Vec<&'a FilterExpr>) {
+        match e {
+            FilterExpr::And(children) => {
+                for c in children {
+                    flatten_and(c, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    let mut terms = Vec::new();
+    flatten_and(expr, &mut terms);
+    let mut saw_non_empty = false;
+    let mut meta_terms: Vec<FilterExpr> = Vec::new();
+    for term in terms {
+        if is_non_empty_field_predicate(term, target_field) {
+            saw_non_empty = true;
+        } else {
+            meta_terms.push(term.clone());
+        }
+    }
+    if !saw_non_empty {
+        return None;
+    }
+    let rem_filter = match meta_terms.len() {
+        0 => FilterExpr::True,
+        1 => meta_terms.into_iter().next().unwrap(),
+        _ => FilterExpr::And(meta_terms),
+    };
+    let rem_pmf = analyze_pure_meta_filter(&rem_filter)?;
+    Some((rem_filter, rem_pmf))
+}
+
 const STREAM_STRIPE_WAVE_SIZE: usize = 16;
 /// Safety cap on total distinct-count hash-set entries held inside Gear-1 Pure Rust before
 /// transparently escalating to Gear-2 DuckDB's out-of-core spillable 2-stage radix `GROUP BY`.
@@ -613,6 +814,73 @@ fn estimate_row_map_bytes(row: &BTreeMap<String, Value>) -> usize {
             .saturating_add(estimate_json_value_bytes(v));
     }
     total
+}
+
+/// Budget charges for cells that `fillnull` and `table` write into every row without reading them
+/// from the data (f091). Query text is multiplied by the row count here, so a 200 KiB fill value
+/// or thousands of invented columns must count.
+///
+/// The first 8 columns of a QUERY are free, up to 64 bytes of text per cell: they cost no more
+/// than the row itself, and an ordinary `fillnull value="N/A" a, b, c` over a million groups must
+/// keep working. Create one per query, next to its byte budget, never one per stage.
+pub(crate) struct SyntheticCells {
+    free_columns: usize,
+}
+
+impl SyntheticCells {
+    const FREE_VALUE_BYTES: usize = 64;
+
+    pub(crate) fn per_query() -> Self {
+        Self { free_columns: 8 }
+    }
+
+    /// Use up to `columns` of the free columns that are left; returns how many are free.
+    pub(crate) fn take_free(&mut self, columns: usize) -> usize {
+        let free = columns.min(self.free_columns);
+        self.free_columns -= free;
+        free
+    }
+
+    /// Bytes for the empty slots of `columns` added columns.
+    pub(crate) fn slot_bytes(rows: usize, columns: usize) -> usize {
+        rows.saturating_mul(columns).saturating_mul(std::mem::size_of::<TypedCell>())
+    }
+
+    /// Bytes for the text of one cell.
+    pub(crate) fn text_bytes(free: bool, value_bytes: usize) -> usize {
+        if free {
+            value_bytes.saturating_sub(Self::FREE_VALUE_BYTES)
+        } else {
+            value_bytes
+        }
+    }
+
+    /// Bytes for a `table` stage. A repeated column clones the whole cell again, so the text of
+    /// every repeat is charged in full.
+    pub(crate) fn table_stage_bytes<'a>(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = &'a Vec<TypedCell>>,
+        col_indices: &[Option<usize>],
+    ) -> usize {
+        let mut seen = HashSet::new();
+        let repeated: Vec<usize> = col_indices
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|i| !seen.insert(*i))
+            .collect();
+        let added = col_indices.iter().filter(|c| c.is_none()).count() + repeated.len();
+        let free = self.take_free(added);
+        let mut bytes = Self::slot_bytes(rows.len(), added - free);
+        if !repeated.is_empty() {
+            for row in rows {
+                for &i in &repeated {
+                    bytes = bytes.saturating_add(typed_cell_heap_bytes(&row[i]));
+                }
+            }
+        }
+        bytes
+    }
 }
 
 #[inline]
@@ -948,10 +1216,56 @@ pub struct UuidResolveResult {
 pub const DUCKDB_DROP_AFTER_SCAN_ROWS: usize = 500_000;
 
 /// Unified Two-Gear Native-nPL Query Engine (Gear-1 Pure Rust + Shared Pooled Gear-2 Embedded MIT DuckDB).
-/// Stripe-task threshold above which scans switch to scan-resistant `StripeFilters` reads
+/// Stripe count above which a scheduled detection sweep switches to scan-resistant
+/// `StripeFilters` reads
 /// (serving existing global LRU cache hits with 0 I/O while loading misses into a wave-local map
 /// dropped immediately at the end of each wave without filling or thrashing the global cache).
 pub const STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD: usize = 256;
+
+/// Bytes of stripe filters that one query may still add to the shared cache (NAN-6179).
+///
+/// A query keeps the filters it reads until it has used half of the cache, so repeating a wide
+/// "not found" hunt does not read and verify them again, and no single scan can flush what other
+/// queries use. Scans visit stripes in a fixed order, so a scan that is too big for its share
+/// finds the same part cached next time. Filters past the share are dropped after use.
+#[derive(Clone)]
+struct FilterCacheQuota(Arc<AtomicUsize>);
+
+impl FilterCacheQuota {
+    fn new() -> Self {
+        let share = crate::storage::reader::global_stripe_filter_cache().max_bytes() / 2;
+        Self(Arc::new(AtomicUsize::new(share)))
+    }
+
+    /// Cached filters belong to an open reader. When a scan opens more segments than the reader
+    /// cache holds, its readers close behind it, so caching their filters would be wasted.
+    fn for_scan(readers_stay_open: bool) -> Self {
+        if readers_stay_open {
+            Self::new()
+        } else {
+            Self(Arc::new(AtomicUsize::new(0)))
+        }
+    }
+
+    fn for_batches(batches: &SegmentBatchSource<'_>) -> Self {
+        Self::for_scan(!matches!(
+            batches,
+            SegmentBatchSource::Lazy {
+                scan_resistant: true,
+                ..
+            }
+        ))
+    }
+
+    /// Read one stripe's filters, keeping them in the shared cache while the share lasts.
+    fn read(
+        &self,
+        seg: &SegmentReader,
+        stripe_idx: u32,
+    ) -> crate::storage::Result<Arc<StripeFilters>> {
+        seg.read_stripe_filters_within(stripe_idx, &self.0)
+    }
+}
 
 /// Default number of [`LiveSegment`]s opened concurrently in one bounded-RAM Gear-1 execution wave.
 pub const DEFAULT_LIVE_SEGMENT_BATCH_SIZE: usize = 48;
@@ -1258,7 +1572,7 @@ enum SegmentBatchSource<'a> {
 
 /// Read-only segment schema summary implemented for both already-open [`SegmentReader`]s and
 /// lightweight [`LiveSegment`] handles (interned `LiveSegmentSchema` — zero `.seg` file opens!).
-trait SegmentSchemaSummary {
+trait SegmentSchemaSummary: Send + Sync {
     fn summary_ocsf_version(&self) -> OcsfVersion;
     fn summary_class_uid(&self) -> u32;
     fn summary_scalar_columns(&self) -> &[String];
@@ -1266,14 +1580,123 @@ trait SegmentSchemaSummary {
     fn summary_col_dtype_masks(&self) -> &HashMap<String, u8>;
     fn summary_array_leaf_dtype_masks(&self) -> &HashMap<String, HashMap<String, u8>>;
     fn summary_time_bounds(&self) -> (i64, i64, u64);
-    fn summary_segment_id(&self) -> &str;
-    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]);
-    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String>;
+    /// Columns that a restricted caller may see, `None` if that is all of them.
+    fn summary_visible_columns(&self, rbac: &RbacScope) -> Option<Arc<HashSet<String>>>;
     /// Whether this segment's column schema is already resident in RAM without issuing remote I/O.
     #[inline]
     fn summary_has_cached_schema(&self) -> bool {
         true
     }
+}
+
+/// Column names and array paths of `seg` that a caller with this scope may see, or `None` if the
+/// scope hides no row of the segment.
+///
+/// Segments hold several source types, and the footer lists the columns of all of them. Any code
+/// that offers column names from a footer must filter them with this, or a source-restricted user
+/// learns the field names of denied sources (f239).
+pub fn visible_columns_for_scope(
+    seg: &SegmentReader,
+    rbac: &RbacScope,
+) -> Option<Arc<HashSet<String>>> {
+    visible_columns_with(seg.meta(), seg.file_len(), seg.expected_sha256(), rbac, || {
+        Some(scoped_visible_columns(seg, rbac))
+    })
+}
+
+/// Visible columns by segment content and allowed sources. Segments are immutable, so an entry
+/// never goes stale. A segment whose metadata does not name its sources has no such key and is
+/// never cached.
+#[derive(Default)]
+struct VisibleColumnsCache {
+    entries: HashMap<([u8; 32], Vec<u16>), Arc<HashSet<String>>>,
+    bytes: usize,
+}
+
+static VISIBLE_COLUMNS_CACHE: LazyLock<std::sync::Mutex<VisibleColumnsCache>> =
+    LazyLock::new(Default::default);
+const VISIBLE_COLUMNS_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// `compute` returns `None` if the segment cannot be read; then nothing is visible.
+fn visible_columns_with(
+    meta: &SegmentMeta,
+    file_len: u64,
+    sha256: [u8; 32],
+    rbac: &RbacScope,
+    compute: impl FnOnce() -> Option<HashSet<String>>,
+) -> Option<Arc<HashSet<String>>> {
+    if !rbac.allows_tenant(&meta.tenant_id) {
+        return Some(Arc::default());
+    }
+    let row_mask = rbac.segment_row_mask(&meta.segment_id, file_len, sha256);
+    let hides_source = rbac.is_source_restricted()
+        && (meta.source_type_ids.is_empty()
+            || !meta.source_type_ids.iter().all(|&id| rbac.allows(id)));
+    if !hides_source {
+        let mask = row_mask?;
+        if let Some(cols) = &mask.visible_columns {
+            return Some(Arc::clone(cols));
+        }
+    }
+    if row_mask.is_some() || sha256 == [0u8; 32] || meta.source_type_ids.is_empty() {
+        return Some(Arc::new(compute().unwrap_or_default()));
+    }
+    let mut allowed: Vec<u16> = meta
+        .source_type_ids
+        .iter()
+        .copied()
+        .filter(|&id| rbac.allows(id))
+        .collect();
+    allowed.sort_unstable();
+    let key = (sha256, allowed);
+    let lock = || VISIBLE_COLUMNS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cols) = lock().entries.get(&key) {
+        return Some(Arc::clone(cols));
+    }
+    let Some(cols) = compute() else {
+        return Some(Arc::default());
+    };
+    let cols = Arc::new(cols);
+    let bytes = 128 + cols.iter().map(|c| c.len() + 48).sum::<usize>();
+    let mut cache = lock();
+    if cache.bytes + bytes > VISIBLE_COLUMNS_CACHE_MAX_BYTES {
+        *cache = VisibleColumnsCache::default();
+    }
+    if cache.entries.insert(key, Arc::clone(&cols)).is_none() {
+        cache.bytes += bytes;
+    }
+    Some(cols)
+}
+
+fn scoped_visible_columns(seg: &SegmentReader, rbac: &RbacScope) -> HashSet<String> {
+    // The rows a scan with this scope would read, so columns and rows cannot disagree.
+    let mut visible_rows = 0u64;
+    let stripes = seg
+        .footer()
+        .stripes
+        .iter()
+        .map(|s_dir| match compute_allowed_stripe_rows(seg, s_dir, rbac, None).0 {
+            None => {
+                visible_rows += u64::from(s_dir.row_count);
+                StripeRowMask::AllVisible
+            }
+            Some(rows) => {
+                visible_rows += rows.len() as u64;
+                let mut bits = vec![false; s_dir.row_count as usize];
+                for r in rows {
+                    if let Some(bit) = bits.get_mut(r as usize) {
+                        *bit = true;
+                    }
+                }
+                StripeRowMask::from_bools(&bits)
+            }
+        })
+        .collect();
+    seg.compute_visible_columns_for_row_mask(&SegmentRowMask {
+        stripes,
+        visible_rows,
+        visible_columns: None,
+    })
 }
 
 impl SegmentSchemaSummary for SegmentReader {
@@ -1306,19 +1729,8 @@ impl SegmentSchemaSummary for SegmentReader {
         let m = self.meta();
         (m.min_event_time_ms, m.max_event_time_ms, m.row_count)
     }
-    #[inline]
-    fn summary_segment_id(&self) -> &str {
-        &self.meta().segment_id
-    }
-    #[inline]
-    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]) {
-        (&self.meta().segment_id, self.file_len(), self.expected_sha256())
-    }
-    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String> {
-        if let Some(ref cols) = mask.visible_columns {
-            return cols.as_ref().clone();
-        }
-        self.compute_visible_columns_for_row_mask(mask)
+    fn summary_visible_columns(&self, rbac: &RbacScope) -> Option<Arc<HashSet<String>>> {
+        visible_columns_for_scope(self, rbac)
     }
 }
 
@@ -1352,22 +1764,15 @@ impl SegmentSchemaSummary for LiveSegment {
         let m = self.meta();
         (m.min_event_time_ms, m.max_event_time_ms, m.row_count)
     }
-    #[inline]
-    fn summary_segment_id(&self) -> &str {
-        &self.meta().segment_id
-    }
-    #[inline]
-    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]) {
-        (&self.meta().segment_id, self.file_len(), self.expected_sha256())
-    }
-    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String> {
-        if let Some(ref cols) = mask.visible_columns {
-            return cols.as_ref().clone();
-        }
-        match self.open_uncached() {
-            Ok(reader) => reader.compute_visible_columns_for_row_mask(mask),
-            Err(_) => HashSet::new(), // Fail closed: never leak unverified columns on open failure.
-        }
+    fn summary_visible_columns(&self, rbac: &RbacScope) -> Option<Arc<HashSet<String>>> {
+        visible_columns_with(
+            self.meta(),
+            self.file_len(),
+            self.expected_sha256(),
+            rbac,
+            // Fail closed: never leak unverified columns on open failure.
+            || Some(scoped_visible_columns(&*self.open_uncached().ok()?, rbac)),
+        )
     }
     #[inline]
     fn summary_has_cached_schema(&self) -> bool {
@@ -1404,16 +1809,8 @@ impl<T: SegmentSchemaSummary + ?Sized> SegmentSchemaSummary for Arc<T> {
     fn summary_time_bounds(&self) -> (i64, i64, u64) {
         (**self).summary_time_bounds()
     }
-    #[inline]
-    fn summary_segment_id(&self) -> &str {
-        (**self).summary_segment_id()
-    }
-    #[inline]
-    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]) {
-        (**self).summary_mask_identity()
-    }
-    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String> {
-        (**self).summary_visible_columns_for_mask(mask)
+    fn summary_visible_columns(&self, rbac: &RbacScope) -> Option<Arc<HashSet<String>>> {
+        (**self).summary_visible_columns(rbac)
     }
     #[inline]
     fn summary_has_cached_schema(&self) -> bool {
@@ -1450,16 +1847,8 @@ impl<T: SegmentSchemaSummary + ?Sized> SegmentSchemaSummary for &T {
     fn summary_time_bounds(&self) -> (i64, i64, u64) {
         (**self).summary_time_bounds()
     }
-    #[inline]
-    fn summary_segment_id(&self) -> &str {
-        (**self).summary_segment_id()
-    }
-    #[inline]
-    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]) {
-        (**self).summary_mask_identity()
-    }
-    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String> {
-        (**self).summary_visible_columns_for_mask(mask)
+    fn summary_visible_columns(&self, rbac: &RbacScope) -> Option<Arc<HashSet<String>>> {
+        (**self).summary_visible_columns(rbac)
     }
     #[inline]
     fn summary_has_cached_schema(&self) -> bool {
@@ -2020,6 +2409,19 @@ impl QueryEngine {
         PrevalenceRuntimeSettings::unpack(self.prevalence_settings.load(Ordering::Acquire))
     }
 
+    #[inline]
+    fn prevalence_eval_ctx<'a>(
+        &self,
+        snap: Option<&'a PrevalenceSnapshot>,
+        plan: &OptimizedNplPlan,
+    ) -> PrevalenceEvalContext<'a> {
+        PrevalenceEvalContext {
+            snap,
+            settings: self.prevalence_settings(),
+            reference_now_ms: plan.prevalence_reference_ms,
+        }
+    }
+
     /// Cap maximum materialized result rows returned to Rust heap (default `DEFAULT_RESULT_LIMIT`).
     pub fn with_result_limit(mut self, limit: usize) -> Self {
         self.result_limit = limit.max(1);
@@ -2211,10 +2613,7 @@ impl QueryEngine {
         plan.validate_eval_functions()?;
         let compiled = CiCompiledFilter::compile(&plan.scan_filter)?;
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         let mut stats = ScanStats::default();
         let right_cols = self.collect_registered_right_columns(plan);
         let mut guard = self.acquire_duckdb_with_cancel(cancel, rbac.tenant_id.as_deref())?;
@@ -2301,10 +2700,7 @@ impl QueryEngine {
         let t0 = Instant::now();
         check_cancel_ctx(cancel)?;
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         let mut stats = ScanStats::default();
 
         // Tier A: Header-Only Instant Stats (< 1 ms, 0 B column decompression, 100% RBAC-safe!)
@@ -2484,10 +2880,7 @@ impl QueryEngine {
         let t0 = Instant::now();
         check_cancel_ctx(cancel)?;
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         let mut stats = ScanStats::default();
 
         let mut hybrid_tier_a: Option<HeaderOnlyHybridPartition> = None;
@@ -2728,10 +3121,7 @@ impl QueryEngine {
         plan.validate_eval_functions()?;
         let compiled = CiCompiledFilter::compile(&plan.scan_filter)?;
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         let mut stats = ScanStats::default();
         let mut open_failures = LiveSegmentOpenFailures::default();
 
@@ -2821,10 +3211,7 @@ impl QueryEngine {
         let t0 = Instant::now();
         check_cancel_ctx(cancel)?;
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         let mut stats = ScanStats::default();
         let mut open_failures = LiveSegmentOpenFailures::default();
 
@@ -3296,10 +3683,7 @@ impl QueryEngine {
 
         // 4. Scan ONLY the surviving stripes (skipping redundant segment-level filter GETs!).
         let prev_snap = self.prevalence_snapshot();
-        let prev_ctx = PrevalenceEvalContext {
-            snap: prev_snap.as_deref(),
-            settings: self.prevalence_settings(),
-        };
+        let prev_ctx = self.prevalence_eval_ctx(prev_snap.as_deref(), plan);
         if plan.gear == ExecutionGear::Gear1PureRust {
             if is_tier_b_fast_agg_plan(plan) {
                 let saved_stats = stats.clone();
@@ -3580,17 +3964,7 @@ impl QueryEngine {
         };
         let filter_is_true = matches!(plan.scan_filter, FilterExpr::True);
         let two_phase = StripeFilterTwoPhase::from_compiled(compiled);
-        let total_est_stripes: usize = match (&batches, &precollected_open) {
-            (_, Some((tasks, _))) => tasks.len(),
-            (SegmentBatchSource::Lazy { segments, .. }, None) => segments
-                .iter()
-                .map(|s| s.meta().stripe_count.max(1) as usize)
-                .sum(),
-            (SegmentBatchSource::Open(segments), None) => {
-                segments.iter().map(|s| s.footer().stripes.len()).sum()
-            }
-        };
-        let cache_stripe_filters = total_est_stripes <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
+        let filter_quota = FilterCacheQuota::for_batches(&batches);
         let string_byte_budget = Gear1ByteBudget::new(FIELD_STATS_MAX_TOTAL_BYTES);
 
         #[derive(Default)]
@@ -3635,7 +4009,7 @@ impl QueryEngine {
                 compiled,
                 task,
                 Some(wave_filters),
-                cache_stripe_filters,
+                &filter_quota,
                 filter_is_true,
             )? {
                 StripeFilterProbeOutcome::Pruned => return Ok((0, Vec::new(), 0)),
@@ -3975,7 +4349,7 @@ impl QueryEngine {
                     Some(plan),
                     None,
                     cancel,
-                    cache_stripe_filters,
+                    &filter_quota,
                 )?;
                 let outputs: Vec<Result<(u64, Vec<ColPartial>, usize)>> = if wave.len() <= 1
                     || (!filter_is_true && wave_needs_json_fallback(batch_segments, wave, compiled))
@@ -4723,6 +5097,17 @@ enum CompiledPrefixOp {
 struct PrevalenceEvalContext<'a> {
     snap: Option<&'a PrevalenceSnapshot>,
     settings: PrevalenceRuntimeSettings,
+    /// Optional reference timestamp (UTC epoch ms) anchoring `*_first_seen` comparisons
+    /// in place of wall-clock `now()` (e.g., stepped historical backtest windows, NAN-6428).
+    reference_now_ms: Option<i64>,
+}
+
+impl<'a> PrevalenceEvalContext<'a> {
+    #[inline]
+    fn effective_now_ms(&self) -> i64 {
+        self.reference_now_ms
+            .unwrap_or_else(prevalence_query_now_ms)
+    }
 }
 
 impl PrevalenceEvalContext<'static> {
@@ -4732,6 +5117,7 @@ impl PrevalenceEvalContext<'static> {
             rarity_threshold: crate::types::DEFAULT_PREVALENCE_RARITY_THRESHOLD,
             tracking: PrevalenceTrackingFlags::ALL,
         },
+        reference_now_ms: None,
     };
 }
 
@@ -5212,10 +5598,7 @@ impl CompiledPreAggPrefix {
                                 for &(r_u32, slot_u32) in &surviving {
                                     let r = r_u32 as usize;
                                     let slot = slot_u32 as usize;
-                                    let val = expr.eval_to_json_value_with_budget(
-                                        &|f| ov_view.resolve_scalar(f, r),
-                                        &mut row_budgets[slot],
-                                    );
+                                    let val = ov_view.eval_expr(expr, r, &mut row_budgets[slot]);
                                     #[cfg(test)]
                                     dict_vec_counters::inc_row_eval(1);
                                     let rem = row_budgets[slot].remaining();
@@ -5719,10 +6102,7 @@ impl CompiledPreAggPrefix {
                         Some(ctx) => (ctx.tenant_id, ctx.prevalence, ctx.now_ms),
                         None => (
                             "default",
-                            PrevalenceEvalContext {
-                                snap: None,
-                                settings: PrevalenceRuntimeSettings::default(),
-                            },
+                            PrevalenceEvalContext::NONE,
                             prevalence_query_now_ms(),
                         ),
                     };
@@ -6017,6 +6397,94 @@ fn typed_cell_as_finite_f64(cell: &TypedCell) -> Option<f64> {
     }
 }
 
+/// Fields read from the event envelope, which have their own rules in the resolvers.
+fn is_built_in_system_field(field: &str) -> bool {
+    matches!(
+        field,
+        "event_time_ms"
+            | "time"
+            | "_event_time_ms"
+            | "ingest_time_ms"
+            | "_ingest_time_ms"
+            | "class_uid"
+            | "_class_uid"
+            | "source_type_id"
+            | "_source_type_id"
+            | "source_type"
+            | "_source_type"
+            | "id"
+            | "_id"
+            | "ocsf_version"
+            | "_ocsf_version"
+    )
+}
+
+/// Where one field's values live in one stripe, worked out once instead of for every cell
+/// (NAN-6179). Built by [`SegmentStripeView::bind_field`]; a field without a binding takes the
+/// general lookup in [`SegmentStripeView::resolve_scalar_base`].
+#[derive(Clone, Copy)]
+struct FieldBinding<'a> {
+    /// The highest-priority column. A non-empty value here is the field's value.
+    first: BoundColumn<'a>,
+    /// Nothing else in the stripe can hold the field (another candidate column, a JSON-encoded
+    /// parent, an array of JSON strings, `unmapped_tail`), so a row without a value in `first`
+    /// has none at all.
+    only_source: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BoundColumn<'a> {
+    Absent,
+    Column(&'a ColumnData),
+    Text(&'a PresenceBitmap, &'a ByteViewColumn),
+}
+
+impl<'a> FieldBinding<'a> {
+    /// The field's value on `row`, or `None` when only the general lookup can tell.
+    #[inline]
+    fn text(&self, row: usize) -> Option<Cow<'a, str>> {
+        match self.first {
+            BoundColumn::Column(col) if col.is_present(row) => {
+                let v = match col.as_str(row) {
+                    Some(s) => Cow::Borrowed(s),
+                    None => Cow::Owned(col.value_as_string(row)),
+                };
+                if !v.is_empty() {
+                    return Some(v);
+                }
+            }
+            BoundColumn::Text(pres, bv) if pres.get(row) => {
+                let v = bv.get(row);
+                if !v.is_empty() {
+                    return Some(Cow::Borrowed(v));
+                }
+            }
+            _ => {}
+        }
+        self.only_source.then_some(Cow::Borrowed(""))
+    }
+
+    /// The field's number on `row` as read by `get`, `Some(None)` when the row has no value, or
+    /// `None` when only the general lookup can tell.
+    #[inline]
+    fn number<T>(&self, row: usize, get: impl Fn(&ColumnValues, usize) -> Option<T>) -> Option<Option<T>> {
+        let present = match self.first {
+            BoundColumn::Column(col) => {
+                let present = col.is_present(row);
+                if present {
+                    if let Some(v) = get(&col.values, row) {
+                        return Some(Some(v));
+                    }
+                }
+                present
+            }
+            BoundColumn::Text(pres, _) => pres.get(row),
+            BoundColumn::Absent => false,
+        };
+        (!present && self.only_source).then_some(None)
+    }
+}
+
 /// Columnar view bridging `OCSF-Seg v1` `StripeBatch` + `ArrayStructStripe` + `CompatAdapter`
 /// into `CompiledFilter::eval_stripe` with zero per-row schema allocations.
 struct SegmentStripeView<'a> {
@@ -6026,6 +6494,8 @@ struct SegmentStripeView<'a> {
     class_uid: u32,
     single_source_type: Option<&'a str>,
     resolved_cache: HashMap<String, ResolvedField>,
+    /// Per-stripe column bindings of the fields in `resolved_cache` that have one.
+    bindings: HashMap<String, FieldBinding<'a>>,
     /// Mapping from logical field name (e.g. `file.hashes.value`, `enrichments.data.detector`,
     /// `file.hashes[].value`, or primitive array `tags`) to `(norm_array_path, Option<child_col>)`
     /// when backed by a loaded Dremel `ArrayStructStripe` rather than a scalar column.
@@ -6112,13 +6582,14 @@ impl<'a> SegmentStripeView<'a> {
 
         let has_unmapped_tail = batch.column(UNMAPPED_TAIL_COLUMN).is_some();
 
-        Self {
+        let mut view = Self {
             batch,
             arrays,
             version,
             class_uid,
             single_source_type,
             resolved_cache,
+            bindings: HashMap::new(),
             array_leaf_map,
             json_string_parent_map,
             array_json_string_leaf_map,
@@ -6129,7 +6600,53 @@ impl<'a> SegmentStripeView<'a> {
             parent_presences: None,
             parent_contains: None,
             scratch: None,
+        };
+        view.bind_fields();
+        view
+    }
+
+    fn bind_fields(&mut self) {
+        self.bindings = self
+            .resolved_cache
+            .iter()
+            .filter_map(|(field, rf)| Some((field.clone(), self.bind_field(field, rf)?)))
+            .collect();
+    }
+
+    fn bind_field(&self, field: &str, rf: &ResolvedField) -> Option<FieldBinding<'a>> {
+        if is_built_in_system_field(field) || self.array_leaf_map.contains_key(field) {
+            return None;
         }
+        // A vendor hint can move a later candidate ahead of the first one, depending on the row.
+        if rf.candidates.len() > 1 && rf.candidates.iter().any(|c| c.source_type_hint.is_some()) {
+            return None;
+        }
+        let first = rf.candidates.first()?;
+        if first.transform != ValueTransform::Identity {
+            return None;
+        }
+        let batch: &'a StripeBatch = self.batch;
+        let column = batch.column(&first.physical_path);
+        let text = self.byte_views.and_then(|m| m.get(&first.physical_path));
+        let only_source = !self.has_unmapped_tail
+            && !(column.is_some() && text.is_some())
+            && rf.candidates[1..]
+                .iter()
+                .all(|c| !self.has_physical_col(&c.physical_path))
+            && rf.candidates.iter().all(|c| {
+                find_json_string_parent_col(&c.physical_path, |p| self.has_physical_col(p))
+                    .is_none()
+                    && resolve_primitive_json_array_parent_in_loaded(&c.physical_path, self.arrays)
+                        .is_none()
+            });
+        Some(FieldBinding {
+            first: match (column, text) {
+                (Some(col), _) => BoundColumn::Column(col),
+                (None, Some((pres, bv))) => BoundColumn::Text(pres, bv),
+                (None, None) => BoundColumn::Absent,
+            },
+            only_source,
+        })
     }
 
     /// Borrow a lightweight overlay view attaching `scratch` to this stripe view without cloning
@@ -6142,6 +6659,7 @@ impl<'a> SegmentStripeView<'a> {
             class_uid: self.class_uid,
             single_source_type: self.single_source_type,
             resolved_cache: self.resolved_cache.clone(),
+            bindings: self.bindings.clone(),
             array_leaf_map: self.array_leaf_map.clone(),
             json_string_parent_map: self.json_string_parent_map.clone(),
             array_json_string_leaf_map: self.array_json_string_leaf_map.clone(),
@@ -6278,6 +6796,7 @@ impl<'a> SegmentStripeView<'a> {
                     }
                 }
             }
+            self.bind_fields();
         }
         self
     }
@@ -6366,7 +6885,7 @@ impl<'a> SegmentStripeView<'a> {
             .column(UNMAPPED_TAIL_COLUMN)
             .and_then(|c| c.as_str(row_idx))
             .filter(|s| !s.is_empty())
-            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            .and_then(|s| crate::storage::json_depth::from_stored_str::<Value>(s).ok());
         let mut cache = self.unmapped_tail_row_cache.borrow_mut();
         *cache = Some((row_idx, parsed));
         cache
@@ -6815,6 +7334,14 @@ impl<'a> SegmentStripeView<'a> {
     }
 
     fn resolve_scalar_base(&self, field: &str, row_idx: usize) -> String {
+        if let Some(v) = self.bindings.get(field).and_then(|b| b.text(row_idx)) {
+            return v.into_owned();
+        }
+        self.resolve_scalar_general(field, row_idx)
+    }
+
+    /// Resolve one cell without a [`FieldBinding`].
+    fn resolve_scalar_general(&self, field: &str, row_idx: usize) -> String {
         // Fast path for built-in system columns!
         match field {
             "event_time_ms" | "time" | "_event_time_ms" => {
@@ -6895,6 +7422,9 @@ impl<'a> SegmentStripeView<'a> {
             };
         }
         let field = self.resolve_scratch_alias(field).unwrap_or(field);
+        if let Some(v) = self.bindings.get(field).and_then(|b| b.text(row_idx)) {
+            return v;
+        }
         // Handle built-in system columns BEFORE `resolved_cache` (physical names are `_`-prefixed!).
         match field {
             "source_type" | "_source_type" => {
@@ -7314,7 +7844,61 @@ impl<'a> SegmentStripeView<'a> {
         self.resolve_opt_i64_base(field, row_idx)
     }
 
+    /// [`parse_eval_num`] of the field's text, reading number columns directly (NAN-6179). Whole
+    /// and finite numbers survive the trip through text unchanged, so the two agree.
+    fn eval_number(&self, field: &str, row_idx: usize) -> f64 {
+        if let Some(cell) = self.lookup_scratch_cell(field, row_idx) {
+            return match cell {
+                None => 0.0,
+                Some(TypedCell::I64(v)) => *v as f64,
+                Some(TypedCell::U64(v)) => *v as f64,
+                Some(TypedCell::F64(v)) if v.is_finite() => *v,
+                Some(TypedCell::Str(s)) => parse_eval_num(s),
+                Some(_) => parse_eval_num(&self.resolve_scalar(field, row_idx)),
+            };
+        }
+        let field = self.resolve_scratch_alias(field).unwrap_or(field);
+        if let Some(b) = self.bindings.get(field) {
+            if let BoundColumn::Column(col) = b.first {
+                if col.is_present(row_idx) {
+                    match &col.values {
+                        ColumnValues::Int64(v) => return v[row_idx] as f64,
+                        ColumnValues::UInt64(v) => return v[row_idx] as f64,
+                        ColumnValues::Float64(v) if v[row_idx].is_finite() => return v[row_idx],
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(text) = b.text(row_idx) {
+                return parse_eval_num(&text);
+            }
+        }
+        parse_eval_num(&self.resolve_scalar_base(field, row_idx))
+    }
+
+    /// Evaluate `expr` on one row.
+    fn eval_expr(
+        &self,
+        expr: &EvalExpr,
+        row_idx: usize,
+        budget: &mut EvalStringBudget,
+    ) -> Value {
+        expr.eval_arithmetic(&|f| self.eval_number(f, row_idx))
+            .unwrap_or_else(|| {
+                expr.eval_to_json_value_with_budget(&|f| self.resolve_scalar(f, row_idx), budget)
+            })
+    }
+
     fn resolve_opt_i64_base(&self, field: &str, row_idx: usize) -> Option<i64> {
+        if let Some(v) = self.bindings.get(field).and_then(|b| {
+            b.number(row_idx, |values, r| match values {
+                ColumnValues::Int64(v) => v.get(r).copied(),
+                ColumnValues::UInt64(v) => v.get(r).and_then(|&x| i64::try_from(x).ok()),
+                _ => None,
+            })
+        }) {
+            return v;
+        }
         match field {
             "event_time_ms" | "time" | "_event_time_ms" => {
                 return self.batch.get_i64(COL_EVENT_TIME_MS, row_idx);
@@ -7371,6 +7955,15 @@ impl<'a> SegmentStripeView<'a> {
     }
 
     fn resolve_opt_u64_base(&self, field: &str, row_idx: usize) -> Option<u64> {
+        if let Some(v) = self.bindings.get(field).and_then(|b| {
+            b.number(row_idx, |values, r| match values {
+                ColumnValues::UInt64(v) => v.get(r).copied(),
+                ColumnValues::Int64(v) => v.get(r).and_then(|&x| u64::try_from(x).ok()),
+                _ => None,
+            })
+        }) {
+            return v;
+        }
         let rf_owned;
         let rf = if let Some(cached) = self.resolved_cache.get(field) {
             cached
@@ -7401,6 +7994,16 @@ impl<'a> SegmentStripeView<'a> {
     }
 
     fn resolve_opt_f64_base(&self, field: &str, row_idx: usize) -> Option<f64> {
+        if let Some(v) = self.bindings.get(field).and_then(|b| {
+            b.number(row_idx, |values, r| match values {
+                ColumnValues::Float64(v) => v.get(r).copied(),
+                ColumnValues::Int64(v) => v.get(r).map(|&x| x as f64),
+                ColumnValues::UInt64(v) => v.get(r).map(|&x| x as f64),
+                _ => None,
+            })
+        }) {
+            return v;
+        }
         let rf_owned;
         let rf = if let Some(cached) = self.resolved_cache.get(field) {
             cached
@@ -7439,6 +8042,14 @@ impl<'a> SegmentStripeView<'a> {
     }
 
     fn resolve_opt_bool_base(&self, field: &str, row_idx: usize) -> Option<bool> {
+        if let Some(v) = self.bindings.get(field).and_then(|b| {
+            b.number(row_idx, |values, r| match values {
+                ColumnValues::Bool(v) => v.get(r).copied(),
+                _ => None,
+            })
+        }) {
+            return v;
+        }
         let rf_owned;
         let rf = if let Some(cached) = self.resolved_cache.get(field) {
             cached
@@ -8101,7 +8712,7 @@ fn json_meta_cell_matches(raw: &str, pred: &dyn Fn(&str) -> bool) -> bool {
         return false;
     }
     let json_slice = raw.strip_prefix("__json__").unwrap_or(raw);
-    if let Ok(doc) = serde_json::from_str::<Value>(json_slice) {
+    if let Ok(doc) = crate::storage::json_depth::from_stored_str::<Value>(json_slice) {
         json_any_string_leaf_matches(&doc, pred)
     } else {
         pred(json_slice)
@@ -8110,7 +8721,7 @@ fn json_meta_cell_matches(raw: &str, pred: &dyn Fn(&str) -> bool) -> bool {
 
 #[inline]
 fn jtype_json_cell_matches(raw: &str, pred: &dyn Fn(&str) -> bool) -> bool {
-    if let Ok(doc) = serde_json::from_str::<Value>(raw) {
+    if let Ok(doc) = crate::storage::json_depth::from_stored_str::<Value>(raw) {
         json_any_string_leaf_matches(&doc, pred)
     } else {
         pred(raw)
@@ -8149,7 +8760,7 @@ fn probe_stripe_filters_tristate(
     compiled: &CiCompiledFilter,
     task: &StripeTask,
     wave_filters: Option<&HashMap<(usize, u32), Arc<StripeFilters>>>,
-    cache_filters: bool,
+    filter_quota: &FilterCacheQuota,
     already_proven_true: bool,
 ) -> Result<StripeFilterProbeOutcome> {
     let seg_may_spill = seg.may_have_spilled_root_columns();
@@ -8165,7 +8776,7 @@ fn probe_stripe_filters_tristate(
     }
     let filters = match wave_filters.and_then(|wf| wf.get(&(task.seg_idx, s_dir.stripe_idx))) {
         Some(f) => Arc::clone(f),
-        None => seg.read_stripe_filters_with_policy(s_dir.stripe_idx, cache_filters)?,
+        None => filter_quota.read(seg, s_dir.stripe_idx)?,
     };
     let ver = seg.trigram_index_version();
     if task.check_fuse
@@ -8571,16 +9182,15 @@ fn active_segments_for_tasks(
 /// range GETs instead of serializing them on `QUERY_CPU_POOL` (`CP-9` + `FP-6`).
 ///
 /// Returns a **wave-local** map of loaded `StripeFilters` that callers drop as soon as the wave
-/// completes. When `cache_insert == false` (wide scan `> STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD`),
-/// misses are NEVER inserted into the global LRU cache, guaranteeing bounded filter RAM across
-/// multi-thousand-stripe historical queries.
+/// completes. Misses go into the global LRU cache only while `filter_quota` lasts, guaranteeing
+/// bounded filter RAM across multi-thousand-stripe historical queries.
 fn prefetch_stripe_filters_on_io_pool(
     segments: &[Arc<SegmentReader>],
     tasks: &[StripeTask],
     plan: Option<&OptimizedNplPlan>,
     pure_meta_filter: Option<&PureMetaFilter>,
     cancel: Option<&QueryCancelContext>,
-    cache_insert: bool,
+    filter_quota: &FilterCacheQuota,
 ) -> Result<HashMap<(usize, u32), Arc<StripeFilters>>> {
     prefetch_stripe_filters_for_filter_on_pool(
         segments,
@@ -8589,7 +9199,7 @@ fn prefetch_stripe_filters_on_io_pool(
         pure_meta_filter,
         cancel,
         None,
-        cache_insert,
+        filter_quota,
         false,
         4,
     )
@@ -8601,7 +9211,7 @@ fn prefetch_stripe_filters_on_column_pool(
     plan: Option<&OptimizedNplPlan>,
     pure_meta_filter: Option<&PureMetaFilter>,
     cancel: Option<&QueryCancelContext>,
-    cache_insert: bool,
+    filter_quota: &FilterCacheQuota,
 ) -> Result<HashMap<(usize, u32), Arc<StripeFilters>>> {
     prefetch_stripe_filters_for_filter_on_pool(
         segments,
@@ -8610,7 +9220,7 @@ fn prefetch_stripe_filters_on_column_pool(
         pure_meta_filter,
         cancel,
         None,
-        cache_insert,
+        filter_quota,
         true,
         2,
     )
@@ -8623,7 +9233,7 @@ fn prefetch_stripe_filters_for_filter_on_io_pool(
     pure_meta_filter: Option<&PureMetaFilter>,
     cancel: Option<&QueryCancelContext>,
     abort: Option<&AtomicBool>,
-    cache_insert: bool,
+    filter_quota: &FilterCacheQuota,
 ) -> Result<HashMap<(usize, u32), Arc<StripeFilters>>> {
     prefetch_stripe_filters_for_filter_on_pool(
         segments,
@@ -8632,7 +9242,7 @@ fn prefetch_stripe_filters_for_filter_on_io_pool(
         pure_meta_filter,
         cancel,
         abort,
-        cache_insert,
+        filter_quota,
         false,
         4,
     )
@@ -8646,7 +9256,7 @@ fn prefetch_stripe_filters_for_filter_on_pool(
     pure_meta_filter: Option<&PureMetaFilter>,
     cancel: Option<&QueryCancelContext>,
     abort: Option<&AtomicBool>,
-    cache_insert: bool,
+    filter_quota: &FilterCacheQuota,
     use_column_pool: bool,
     min_cold_tasks: usize,
 ) -> Result<HashMap<(usize, u32), Arc<StripeFilters>>> {
@@ -8691,9 +9301,7 @@ fn prefetch_stripe_filters_for_filter_on_pool(
                 // Best-effort prefetch (Opus LOW #9): ignore individual stripe I/O errors here so
                 // `head N` early-stop queries never fail on a later stripe they would never visit;
                 // actual visited stripes still report I/O errors authoritatively during execution.
-                let res = segments[seg_idx]
-                    .read_stripe_filters_with_policy(stripe_idx, cache_insert)
-                    .ok();
+                let res = filter_quota.read(&segments[seg_idx], stripe_idx).ok();
                 ((seg_idx, stripe_idx), res)
             })
             .collect()
@@ -8802,7 +9410,7 @@ fn scan_segments_gear1_inner(
         || plan.stages.iter().any(|s| {
             matches!(s, PipeStage::Prevalence { conditions, .. } if !conditions.is_empty())
         });
-    let prevalence_now_ms = prevalence_query_now_ms();
+    let prevalence_now_ms = prevalence_snap.effective_now_ms();
 
     let table_cols: Option<Vec<String>> = plan
         .stages
@@ -8908,14 +9516,7 @@ fn scan_segments_gear1_inner(
     let two_phase = StripeFilterTwoPhase::from_compiled(compiled);
     let pure_meta_filter = analyze_pure_meta_filter(&plan.scan_filter);
 
-    let total_est_stripes: usize = match &batches {
-        SegmentBatchSource::Open(segs) => segs.iter().map(|s| s.footer().stripes.len()).sum(),
-        SegmentBatchSource::Lazy { segments, .. } => segments
-            .iter()
-            .map(|s| s.meta().stripe_count.max(1) as usize)
-            .sum(),
-    };
-    let cache_stripe_filters = total_est_stripes <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
+    let filter_quota = FilterCacheQuota::for_batches(&batches);
 
     // Shared atomic row budget across parallel stripes so a 32-stripe wave NEVER materializes
     // `32 * probe_limit` wide `BTreeMap` rows before truncating, plus a shared cumulative byte
@@ -8935,8 +9536,6 @@ fn scan_segments_gear1_inner(
         if let Some(t) = telemetry {
             t.add_stripes_total(tasks.len() as u64);
         }
-        let batch_cache_filters =
-            cache_stripe_filters && tasks.len() <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
 
         let run_one = |task: &StripeTask,
                        pre_probed: Option<bool>|
@@ -8974,7 +9573,7 @@ fn scan_segments_gear1_inner(
                         compiled,
                         task,
                         None,
-                        batch_cache_filters,
+                        &filter_quota,
                         meta_proven_true,
                     )? {
                         StripeFilterProbeOutcome::Pruned => {
@@ -9082,7 +9681,7 @@ fn scan_segments_gear1_inner(
             // Phase B (Late Materialization): Load ONLY remaining projection columns + array leaves on hit stripes!
             // Canonicalize OCSF 2.0 column names on `SELECT *` so mixed 1.x + 2.0 windows emit consistent
             // canonical fields (`src_endpoint.ip`, `device.hostname`, `process.cmd_line`, etc.).
-            // When this segment carries a `SegmentRowMask`, restrict `SELECT *` schema discovery
+            // When the scope hides rows of this segment (source type or `SegmentRowMask`), restrict `SELECT *` schema discovery
             // strictly to columns present on visible rows BEFORE `row_map` / `FillNull` / `Eval` so
             // denied-only field names never leak even under `| fillnull` while preserving empty
             // user-synthesized `| eval` / `| rename` columns!
@@ -9091,13 +9690,7 @@ fn scan_segments_gear1_inner(
                 cs.insert("event_time_ms".into());
                 cs.insert("class_uid".into());
                 cs.insert("source_type".into());
-                let masked_allowed_cols: Option<HashSet<String>> = rbac
-                    .segment_row_mask(
-                        &seg.meta().segment_id,
-                        seg.file_len(),
-                        seg.expected_sha256(),
-                    )
-                    .map(|m| seg.summary_visible_columns_for_mask(m));
+                let masked_allowed_cols = visible_columns_for_scope(seg, rbac);
                 let is_v2 = CompatAdapter::is_v2(seg.ocsf_version());
                 for c in s_dir.columns.keys() {
                     if c != "raw_data" && c != UNMAPPED_TAIL_COLUMN && !c.starts_with('_') {
@@ -9502,7 +10095,7 @@ fn scan_segments_gear1_inner(
                 Some(plan),
                 pure_meta_filter.as_ref(),
                 cancel,
-                batch_cache_filters,
+                &filter_quota,
             )?;
             enum PreFilterStep<'a> {
                 Pruned {
@@ -10296,7 +10889,7 @@ enum HotArrowStreamSource {
     Open {
         segments: Vec<Arc<SegmentReader>>,
         tasks: Vec<StripeTask>,
-        cache_stripe_filters: bool,
+        filter_quota: FilterCacheQuota,
     },
     Lazy {
         segments: Vec<Arc<LiveSegment>>,
@@ -10304,7 +10897,7 @@ enum HotArrowStreamSource {
         scan_resistant: bool,
         plan: OptimizedNplPlan,
         rbac: RbacScope,
-        cache_stripe_filters: bool,
+        filter_quota: FilterCacheQuota,
         open_failures: Arc<std::sync::Mutex<LiveSegmentOpenFailures>>,
         lazy_pre_stats: Arc<std::sync::Mutex<(usize, usize, usize)>>,
     },
@@ -10329,7 +10922,7 @@ pub(crate) fn spawn_hot_arrow_stream_with_cancel(
     if let Some(ref t) = telemetry {
         t.add_stripes_total(tasks.len() as u64);
     }
-    let cache_stripe_filters = tasks.len() <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
+    let filter_quota = FilterCacheQuota::new();
     let stream_time_topk = extract_stream_time_topk_hint(plan);
     if let Some((_, desc, _)) = &stream_time_topk {
         sort_stripe_tasks_by_event_time(&mut tasks, segments, *desc);
@@ -10347,7 +10940,7 @@ pub(crate) fn spawn_hot_arrow_stream_with_cancel(
         HotArrowStreamSource::Open {
             segments: segments.to_vec(),
             tasks,
-            cache_stripe_filters,
+            filter_quota,
         },
     )
 }
@@ -10412,13 +11005,9 @@ pub(crate) fn spawn_hot_arrow_stream_over_live_segments_with_cancel(
             });
         }
     }
-    let total_est_stripes: usize = ordered_live
-        .iter()
-        .map(|s| s.meta().stripe_count.max(1) as usize)
-        .sum();
     let cache_cap = ordered_live.iter().find_map(|s| s.reader_cache_capacity());
     let scan_resistant = cache_cap.is_some_and(|cap| ordered_live.len() > cap);
-    let cache_stripe_filters = total_est_stripes <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
+    let filter_quota = FilterCacheQuota::for_scan(!scan_resistant);
     let has_tasks = !ordered_live.is_empty();
     let open_failures = Arc::new(std::sync::Mutex::new(LiveSegmentOpenFailures::default()));
     let lazy_pre_stats = Arc::new(std::sync::Mutex::new((0usize, 0usize, 0usize)));
@@ -10437,7 +11026,7 @@ pub(crate) fn spawn_hot_arrow_stream_over_live_segments_with_cancel(
             scan_resistant,
             plan: plan.clone(),
             rbac: rbac.clone(),
-            cache_stripe_filters,
+            filter_quota,
             open_failures,
             lazy_pre_stats,
         },
@@ -10793,15 +11382,9 @@ fn spawn_hot_arrow_stream_inner(
         });
     }
 
-    let prod_cache_stripe_filters = match &source {
-        HotArrowStreamSource::Open {
-            cache_stripe_filters,
-            ..
-        }
-        | HotArrowStreamSource::Lazy {
-            cache_stripe_filters,
-            ..
-        } => *cache_stripe_filters,
+    let prod_filter_quota = match &source {
+        HotArrowStreamSource::Open { filter_quota, .. }
+        | HotArrowStreamSource::Lazy { filter_quota, .. } => filter_quota.clone(),
     };
     let prod_compiled = compiled.clone();
     let prod_scan_filter = plan.scan_filter.clone();
@@ -10858,7 +11441,7 @@ fn spawn_hot_arrow_stream_inner(
                     &prod_compiled,
                     task,
                     Some(wave_filters),
-                    prod_cache_stripe_filters,
+                    &prod_filter_quota,
                     meta_proven_true,
                 )? {
                     StripeFilterProbeOutcome::Pruned => {
@@ -11304,7 +11887,7 @@ fn spawn_hot_arrow_stream_inner(
                                 prod_pure_meta_filter.as_ref(),
                                 prod_cancel_ctx.as_ref(),
                                 Some(&prod_cancel),
-                                prod_cache_stripe_filters,
+                                &prod_filter_quota,
                             )?
                         } else {
                             HashMap::new()
@@ -11892,6 +12475,8 @@ pub(crate) fn apply_post_duckdb_prevalence_tail_pub(
     tail_stages: &[PipeStage],
     tenant_id: &str,
     prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_settings: PrevalenceRuntimeSettings,
+    prevalence_reference_ms: Option<i64>,
     result_limit: usize,
 ) -> Result<()> {
     apply_post_duckdb_prevalence_tail(
@@ -11900,7 +12485,8 @@ pub(crate) fn apply_post_duckdb_prevalence_tail_pub(
         tenant_id,
         PrevalenceEvalContext {
             snap: prevalence_snap,
-            settings: PrevalenceRuntimeSettings::default(),
+            settings: prevalence_settings,
+            reference_now_ms: prevalence_reference_ms,
         },
         result_limit,
     )
@@ -12620,7 +13206,7 @@ fn scan_column_data_for_keyword(
                         continue;
                     }
                 }
-                if let Ok(doc) = serde_json::from_str::<Value>(raw) {
+                if let Ok(doc) = crate::storage::json_depth::from_stored_str::<Value>(raw) {
                     if json_any_string_leaf_matches(&doc, &pred) {
                         matched[r] = true;
                         any_hit = true;
@@ -12795,6 +13381,68 @@ fn scan_byte_view_for_keyword(
     }
     if any_hit {
         unmatched.retain(|&r| !matched[r as usize]);
+    }
+}
+
+/// Keyword scan of one `raw_data` / `message` chunk, reading rows in `unmatched` (sorted) that
+/// fall in the chunk. Returns the chunk's row count.
+///
+/// CLP chunks are searched without rebuilding every line: a needle found inside a template's fixed
+/// text or inside one dictionary value matches all rows that use it. Only the other rows are
+/// rebuilt, one at a time into a reused buffer, because a needle can span fixed text and a
+/// variable. `message` rows stored as "equal to `raw_data`" are skipped: the caller has already
+/// searched `raw_data` with the same matcher.
+fn scan_text_chunk_for_keyword(
+    chunk: TextChunk<'_>,
+    first_row: usize,
+    matcher: &KeywordMatcher<'_>,
+    unmatched: &[u32],
+    matched: &mut [bool],
+) -> crate::storage::Result<usize> {
+    let rows_in = |len: usize| {
+        let lo = unmatched.partition_point(|&r| (r as usize) < first_row);
+        let hi = unmatched.partition_point(|&r| (r as usize) < first_row + len);
+        &unmatched[lo..hi]
+    };
+    match chunk {
+        TextChunk::Empty { rows } => Ok(rows),
+        TextChunk::Fsst { raw, sym_table } => {
+            let mut bv = ByteViewColumn::new();
+            let pres = decode_fsst_byte_view_append(raw, sym_table, &mut bv)?;
+            if let Some(ac) = matcher.fast_ascii_ac() {
+                if bv.data.is_ascii() && !ac.is_match(&bv.data) {
+                    return Ok(pres.len);
+                }
+            }
+            for &r in rows_in(pres.len) {
+                let at = r as usize - first_row;
+                if pres.get(at) && matcher.is_match(bv.get(at)) {
+                    matched[r as usize] = true;
+                }
+            }
+            Ok(pres.len)
+        }
+        TextChunk::Clp { raw } => {
+            let col = ClpColumn::parse(raw)?;
+            // `is_match` compares ASCII text with this automaton, and lowercases the rest without
+            // changing its ASCII parts, so an ASCII hit on a piece holds for the whole line.
+            let proof = matcher
+                .fast_ascii_ac()
+                .map(|ac| col.prove_rows(|piece| piece.is_ascii() && ac.is_match(piece)));
+            let mut line = Vec::with_capacity(256);
+            for &r in rows_in(col.len()) {
+                let at = r as usize - first_row;
+                if !col.presence.get(at) || col.dedup.as_ref().is_some_and(|d| d.get(at)) {
+                    continue;
+                }
+                if proof.as_ref().is_some_and(|p| p.is_proven(at))
+                    || matcher.is_match(col.row_str(at, &mut line)?)
+                {
+                    matched[r as usize] = true;
+                }
+            }
+            Ok(col.len())
+        }
     }
 }
 
@@ -13050,7 +13698,7 @@ fn eval_keyword_matcher_stripe_streaming_with_loaded(
             }
             if name == "raw_data" || name == "message" || name == UNMAPPED_TAIL_COLUMN {
                 tier3_bulk_text.push(name);
-            } else if name != COL_JSON_META && column_meta_is_pure_fsst_byte_view_eligible(meta) {
+            } else if name != COL_JSON_META && SegmentReader::is_text_column(s_dir, name) {
                 tier2_fsst_bv.push(name);
             } else {
                 tier1_typed_and_dict.push(name);
@@ -13102,7 +13750,7 @@ fn eval_keyword_matcher_stripe_streaming_with_loaded(
             if unmatched.is_empty() {
                 break;
             }
-            if let Some((pres, bv)) = seg.read_stripe_fsst_byte_view(s_dir.stripe_idx, col_name)? {
+            if let Some((pres, bv)) = seg.read_stripe_byte_view(s_dir.stripe_idx, col_name)? {
                 #[cfg(test)]
                 TEST_BYTE_VIEW_EVAL_COLS.fetch_add(1, Ordering::Relaxed);
                 scan_byte_view_for_keyword(&pres, &bv, matcher, &mut unmatched, &mut matched);
@@ -13125,11 +13773,56 @@ fn eval_keyword_matcher_stripe_streaming_with_loaded(
         // Tier 3: One coalesced PAX read for bulk_text (`raw_data`, `message`, `unmapped_tail`),
         // scanning `raw_data` -> `message` -> `unmapped_tail` and dropping immediately!
         if !tier3_bulk_text.is_empty() && !unmatched.is_empty() {
-            let loaded = seg.read_stripe_columns(s_dir.stripe_idx, &tier3_bulk_text)?;
+            let names: Vec<String> = tier3_bulk_text.iter().map(|c| c.to_string()).collect();
+            let fetched = seg.prefetch_stripe_column_ranges(
+                &[(s_dir.stripe_idx, names)],
+                DEFAULT_RANGE_COALESCE_GAP_BYTES,
+                DEFAULT_RANGE_COALESCE_MAX_SPAN_BYTES,
+            )?;
+            // `scan_text_chunk_for_keyword` finds a chunk's rows by binary search.
+            if !unmatched.is_sorted() {
+                unmatched.sort_unstable();
+            }
+            // Set once `raw_data` was searched with this matcher, by this or an earlier step.
+            let mut raw_searched = checked_cols.contains("raw_data");
             for priority_col in ["raw_data", "message", UNMAPPED_TAIL_COLUMN] {
                 if unmatched.is_empty() {
                     break;
                 }
+                if !tier3_bulk_text.contains(&priority_col) {
+                    continue;
+                }
+                let has_dedup = s_dir
+                    .columns
+                    .get(priority_col)
+                    .is_some_and(|m| m.has_msg_eq_raw);
+                if SegmentReader::is_text_column(s_dir, priority_col)
+                    && (!has_dedup || raw_searched)
+                {
+                    seg.visit_stripe_text(
+                        s_dir.stripe_idx,
+                        priority_col,
+                        Some(&fetched),
+                        |first_row, chunk| {
+                            scan_text_chunk_for_keyword(
+                                chunk,
+                                first_row,
+                                matcher,
+                                &unmatched,
+                                &mut matched,
+                            )
+                        },
+                    )?;
+                    unmatched.retain(|&r| !matched[r as usize]);
+                    raw_searched |= priority_col == "raw_data";
+                    continue;
+                }
+                let loaded = seg.read_stripe_columns_with_prefetch(
+                    s_dir.stripe_idx,
+                    &[priority_col],
+                    Some(&fetched),
+                )?;
+                raw_searched |= priority_col == "raw_data";
                 if let Some(col) = loaded.columns.get(priority_col) {
                     scan_column_data_for_keyword(
                         priority_col,
@@ -13371,9 +14064,7 @@ fn eval_keyword_expr_stripe_streaming(
                 if flat_needles.len() == 1 {
                     let needle = flat_needles[0];
                     let ac = if needle.is_ascii() {
-                        AhoCorasick::builder()
-                            .ascii_case_insensitive(true)
-                            .build([needle])
+                        crate::query::filter_eval::build_literal_matcher(true, &[needle])
                             .ok()
                     } else {
                         None
@@ -13392,9 +14083,7 @@ fn eval_keyword_expr_stripe_streaming(
                 }
                 let all_ascii = flat_needles.iter().all(|n| n.is_ascii());
                 let multi_ac = if all_ascii {
-                    AhoCorasick::builder()
-                        .ascii_case_insensitive(true)
-                        .build(&flat_needles)
+                    crate::query::filter_eval::build_literal_matcher(true, &flat_needles)
                         .ok()
                 } else {
                     None
@@ -14267,20 +14956,6 @@ fn column_meta_is_expensive(meta: &ColumnChunkMeta) -> bool {
             .any(|mc| mc.len > 0 && column_codec_is_expensive(mc.codec))
 }
 
-#[inline]
-fn column_meta_is_pure_fsst_byte_view_eligible(meta: &ColumnChunkMeta) -> bool {
-    !meta.is_polymorphic
-        && !meta.has_msg_eq_raw
-        && !meta.has_uid_eq_id
-        && if meta.mini_chunks.is_empty() {
-            meta.codec == ColumnCodec::FsstZstd
-        } else {
-            meta.mini_chunks
-                .iter()
-                .all(|mc| mc.len == 0 || mc.codec == ColumnCodec::FsstZstd)
-        }
-}
-
 /// Returns `true` iff `Compare { field, op }` is a parent-struct presence / non-empty check
 /// (`process != ""` or `process = ""`) that can be evaluated exactly via the union
 /// `PresenceBitmap` across child scalar columns `process.*` instead of reconstructing all 8,192
@@ -14999,7 +15674,7 @@ fn compute_parent_struct_contains(
                     &mut unmatched,
                     &mut matched,
                 );
-            } else if column_meta_is_pure_fsst_byte_view_eligible(meta) {
+            } else if SegmentReader::is_text_column(s_dir, cname) {
                 tier2_fsst_bv.push(cname);
             } else if !column_meta_is_expensive(meta) {
                 tier1_cheap.push(cname);
@@ -15083,7 +15758,7 @@ fn compute_parent_struct_contains(
                         &mut matched,
                     );
                 }
-            } else if let Some((pres, bv)) = seg.read_stripe_fsst_byte_view(s_dir.stripe_idx, cname)? {
+            } else if let Some((pres, bv)) = seg.read_stripe_byte_view(s_dir.stripe_idx, cname)? {
                 #[cfg(test)]
                 TEST_BYTE_VIEW_EVAL_COLS.fetch_add(1, Ordering::Relaxed);
                 scan_byte_view_for_parent_contains(
@@ -15405,24 +16080,15 @@ fn load_and_eval_filter_tier(
                     batch.columns.insert(k, v);
                 }
             } else {
-                let mut regular_refs: Vec<&str> = Vec::with_capacity(refs.len());
-                for &col_path in &refs {
-                    let can_bv = s_dir
-                        .columns
-                        .get(col_path)
-                        .is_some_and(column_meta_is_pure_fsst_byte_view_eligible);
-                    if can_bv {
-                        if let Some((pres, bv)) =
-                            seg.read_stripe_fsst_byte_view(s_dir.stripe_idx, col_path)?
-                        {
-                            #[cfg(test)]
-                            TEST_BYTE_VIEW_EVAL_COLS.fetch_add(1, Ordering::Relaxed);
-                            byte_views.insert(col_path.to_string(), (pres, bv));
-                            continue;
-                        }
-                    }
-                    regular_refs.push(col_path);
-                }
+                let texts = seg.read_stripe_byte_views(s_dir.stripe_idx, &refs)?;
+                #[cfg(test)]
+                TEST_BYTE_VIEW_EVAL_COLS.fetch_add(texts.len() as u64, Ordering::Relaxed);
+                let regular_refs: Vec<&str> = refs
+                    .iter()
+                    .copied()
+                    .filter(|c| !texts.contains_key(*c))
+                    .collect();
+                byte_views.extend(texts);
                 if !regular_refs.is_empty() {
                     let extra = seg.read_stripe_columns(s_dir.stripe_idx, &regular_refs)?;
                     for (k, v) in extra.columns {
@@ -15686,7 +16352,7 @@ fn json_fallback_reconstruct_array_elements(
                 continue;
             }
             if let Some(raw_json) = m.strip_prefix("__json__") {
-                if let Ok(v) = serde_json::from_str::<Value>(raw_json) {
+                if let Ok(v) = crate::storage::json_depth::from_stored_str::<Value>(raw_json) {
                     items.push(v);
                     continue;
                 }
@@ -15703,7 +16369,7 @@ fn json_fallback_reconstruct_array_elements(
         let mut obj = meta_col
             .and_then(|mc| mc.as_str(elem_idx))
             .filter(|s| !s.is_empty() && *s != "__null__" && !s.starts_with("__json__"))
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|s| crate::storage::json_depth::from_stored_str::<Value>(s).ok())
             .and_then(|v| match v {
                 Value::Object(m) => Some(m),
                 _ => None,
@@ -16009,12 +16675,15 @@ pub fn eval_stripe_json_fallback_row_by_row(
             }
         })
         .collect();
-    array_paths.sort_by_key(|k| (k.matches("[]").count(), *k));
-    let mut full_arrays: Vec<(&str, ArrayStructStripe)> = Vec::with_capacity(array_paths.len());
+    array_paths.sort_by_key(|k| (s_dir.arrays[*k].level_offset_chunks.len(), *k));
+    let mut full_arrays: Vec<(Vec<&str>, ArrayStructStripe)> =
+        Vec::with_capacity(array_paths.len());
     for arr_path in array_paths {
         check_cancel_ctx(cancel)?;
         let arr = seg.read_array_struct_stripe(s_dir.stripe_idx, arr_path)?;
-        full_arrays.push((arr_path, arr));
+        if let Some(parts) = crate::storage::reader::readable_array_parts(s_dir, arr_path)? {
+            full_arrays.push((parts, arr));
+        }
     }
 
     let payload_cols: Vec<(&str, &ColumnData)> = full_batch
@@ -16065,7 +16734,7 @@ pub fn eval_stripe_json_fallback_row_by_row(
         if let Some(mc) = json_meta_col {
             if let Some(s) = mc.as_str(r) {
                 if !s.is_empty() {
-                    if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(s) {
+                    if let Ok(Value::Object(m)) = crate::storage::json_depth::from_stored_str::<Value>(s) {
                         json_fallback_deep_merge_objects(&mut root_map, m);
                     }
                 }
@@ -16079,7 +16748,7 @@ pub fn eval_stripe_json_fallback_row_by_row(
         if let Some(tc) = unmapped_tail_col {
             if let Some(tail_json) = tc.as_str(r) {
                 if !tail_json.is_empty() {
-                    if let Ok(Value::Object(mut tmap)) = serde_json::from_str::<Value>(tail_json) {
+                    if let Ok(Value::Object(mut tmap)) = crate::storage::json_depth::from_stored_str::<Value>(tail_json) {
                         if let Some(Value::Object(spilled)) =
                             tmap.remove(UNMAPPED_TAIL_SPILLED_ROOT_KEY)
                         {
@@ -16098,7 +16767,7 @@ pub fn eval_stripe_json_fallback_row_by_row(
                 }
             }
         }
-        for (arr_path, arr) in &full_arrays {
+        for (parts, arr) in &full_arrays {
             if arr.level_offsets.is_empty() {
                 continue;
             }
@@ -16107,7 +16776,6 @@ pub fn eval_stripe_json_fallback_row_by_row(
             if leaf_start == leaf_end {
                 continue;
             }
-            let parts: Vec<&str> = arr_path.split("[].").collect();
             if parts.len() == 1 {
                 crate::storage::dremel::insert_dotted(
                     &mut root_map,
@@ -16115,7 +16783,7 @@ pub fn eval_stripe_json_fallback_row_by_row(
                     arr.reconstruct_row(r),
                 );
             } else {
-                json_fallback_attach_nested_array(&mut root_map, &parts, arr, 0, r);
+                json_fallback_attach_nested_array(&mut root_map, parts, arr, 0, r);
             }
         }
         let rec = crate::types::OcsfRecord {
@@ -16219,11 +16887,14 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
                 .any(|p| json_fallback_path_overlaps(&norm, p))
         })
         .collect();
-    array_paths.sort_by_key(|k| (k.matches("[]").count(), *k));
-    let mut full_arrays: Vec<(&str, ArrayStructStripe)> = Vec::with_capacity(array_paths.len());
+    array_paths.sort_by_key(|k| (s_dir.arrays[*k].level_offset_chunks.len(), *k));
+    let mut full_arrays: Vec<(Vec<&str>, ArrayStructStripe)> =
+        Vec::with_capacity(array_paths.len());
     for arr_path in array_paths {
         let arr = seg.read_array_struct_stripe(s_dir.stripe_idx, arr_path)?;
-        full_arrays.push((arr_path, arr));
+        if let Some(parts) = crate::storage::reader::readable_array_parts(s_dir, arr_path)? {
+            full_arrays.push((parts, arr));
+        }
     }
 
     let payload_cols: Vec<(&str, &ColumnData)> = full_batch
@@ -16263,7 +16934,7 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
         if let Some(mc) = json_meta_col {
             if let Some(s) = mc.as_str(r) {
                 if !s.is_empty() {
-                    if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(s) {
+                    if let Ok(Value::Object(m)) = crate::storage::json_depth::from_stored_str::<Value>(s) {
                         json_fallback_deep_merge_objects(&mut root_map, m);
                     }
                 }
@@ -16277,7 +16948,7 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
         if let Some(tc) = unmapped_tail_col {
             if let Some(tail_json) = tc.as_str(r) {
                 if !tail_json.is_empty() {
-                    if let Ok(Value::Object(mut tmap)) = serde_json::from_str::<Value>(tail_json) {
+                    if let Ok(Value::Object(mut tmap)) = crate::storage::json_depth::from_stored_str::<Value>(tail_json) {
                         if let Some(Value::Object(spilled)) =
                             tmap.remove(UNMAPPED_TAIL_SPILLED_ROOT_KEY)
                         {
@@ -16296,7 +16967,7 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
                 }
             }
         }
-        for (arr_path, arr) in &full_arrays {
+        for (parts, arr) in &full_arrays {
             if arr.level_offsets.is_empty() {
                 continue;
             }
@@ -16305,7 +16976,6 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
             if leaf_start == leaf_end {
                 continue;
             }
-            let parts: Vec<&str> = arr_path.split("[].").collect();
             if parts.len() == 1 {
                 crate::storage::dremel::insert_dotted(
                     &mut root_map,
@@ -16313,7 +16983,7 @@ pub fn eval_stripe_extract_row_fields_json_fallback(
                     arr.reconstruct_row(r),
                 );
             } else {
-                json_fallback_attach_nested_array(&mut root_map, &parts, arr, 0, r);
+                json_fallback_attach_nested_array(&mut root_map, parts, arr, 0, r);
             }
         }
         let doc = Value::Object(root_map);
@@ -16826,9 +17496,18 @@ fn ci_node_needs_json_eval(
         CiFilterNode::ArrayElemMatch { array_path, .. } => {
             let norm = normalize_array_path(array_path);
             let nested = format!("{norm}[].");
-            s_dir.arrays.keys().any(|k| k.starts_with(&nested))
+            s_dir.has_arrays_as_json() || s_dir.arrays.keys().any(|k| k.starts_with(&nested))
         }
         CiFilterNode::Compare { field, op } => {
+            // The field can be in an array that this stripe keeps as JSON, wholly or for some
+            // rows. Only the rebuilt record has all of its values.
+            if s_dir.has_arrays_as_json()
+                && field != "metadata.uid"
+                && system_col_for_logical(field).is_none()
+                && !s_dir.columns.get(field).is_some_and(|m| m.null_count == Some(0))
+            {
+                return true;
+            }
             if let Some((arr, sub)) = split_array_bracket_path(field) {
                 let nested = format!("{}[].{}", normalize_array_path(arr), sub);
                 return s_dir.arrays.keys().any(|k| k == &nested || k.starts_with(&format!("{nested}[]")));
@@ -19279,8 +19958,7 @@ impl AggSlot {
             return;
         }
         if let AggFunc::EvalArg { kind, expr } = func {
-            let val =
-                expr.eval_to_json_value_with_budget(&|f| view.resolve_scalar(f, r), eval_budget);
+            let val = view.eval_expr(expr, r, eval_budget);
             let cell = owned_json_value_to_typed_cell(val);
             let ts_ms = if matches!(kind, EvalAggKind::Earliest | EvalAggKind::Latest) {
                 view.resolve_i64("event_time_ms", r)
@@ -19934,18 +20612,19 @@ fn expand_select_all_logical_cols<S: SegmentSchemaSummary>(
         out.insert("event_time_ms".to_string());
         out.insert("class_uid".to_string());
         out.insert("source_type".to_string());
-        for seg in segments {
-            let masked_allowed_cols: Option<HashSet<String>> = if rbac
-                .segment_row_masks
-                .as_deref()
-                .is_some_and(|m| m.contains_key(seg.summary_segment_id()))
-            {
-                let (seg_id, file_len, sha256) = seg.summary_mask_identity();
-                rbac.segment_row_mask(seg_id, file_len, sha256)
-                    .map(|m| seg.summary_visible_columns_for_mask(m))
+        // Segments with hidden rows may have to be opened, so check them in parallel.
+        let visible: Vec<Option<Arc<HashSet<String>>>> =
+            if rbac.is_source_restricted() || rbac.segment_row_masks.is_some() {
+                query_cpu_pool().install(|| {
+                    segments
+                        .par_iter()
+                        .map(|seg| seg.summary_visible_columns(rbac))
+                        .collect()
+                })
             } else {
-                None
+                vec![None; segments.len()]
             };
+        for (seg, masked_allowed_cols) in segments.iter().zip(visible) {
             let is_v2 = CompatAdapter::is_v2(seg.summary_ocsf_version());
             for c in seg.summary_scalar_columns() {
                 if c == "raw_data" || c == UNMAPPED_TAIL_COLUMN || c.starts_with('_') {
@@ -20307,6 +20986,7 @@ fn apply_post_agg_stages_columnar(
         .map(|row| (row, EvalStringBudget::per_row()))
         .collect();
     let post_budget = Gear1ByteBudget::new(configured_post_agg_budget_bytes());
+    let mut synthetic = SyntheticCells::per_query();
     let max_values_list_bytes = configured_values_list_finalize_max_bytes();
     let max_groups = configured_gear1_max_groups();
     let mut post_truncated = false;
@@ -20415,6 +21095,11 @@ fn apply_post_agg_stages_columnar(
                     .ok()
                     .map(TypedCell::I64)
                     .or_else(|| parse_finite_f64(value).map(TypedCell::F64));
+                let free = synthetic.take_free(if fields.is_empty() { cols.len() } else { fields.len() });
+                let new_cols = fields.iter().skip(free).filter(|f| !cols.contains(f)).count();
+                if !post_budget.charge(SyntheticCells::slot_bytes(rows.len(), new_cols)) {
+                    return Ok(None);
+                }
                 let target_indices: Vec<usize> = if fields.is_empty() {
                     cols.iter()
                         .enumerate()
@@ -20436,7 +21121,7 @@ fn apply_post_agg_stages_columnar(
                     }
                     idxs
                 };
-                for ci in target_indices {
+                for (n, ci) in target_indices.into_iter().enumerate() {
                     let saw_non_num = rows.iter().any(|(r, _)| {
                         let c = &r[ci];
                         !c.is_null_or_empty_str()
@@ -20452,8 +21137,13 @@ fn apply_post_agg_stages_columnar(
                     } else {
                         TypedCell::Str(value.clone())
                     };
+                    let fill_bytes =
+                        SyntheticCells::text_bytes(n < free, typed_cell_heap_bytes(&fill_cell));
                     for (row, _) in &mut rows {
                         if row[ci].is_null_or_empty_str() {
+                            if !post_budget.charge(fill_bytes) {
+                                return Ok(None);
+                            }
                             row[ci] = fill_cell.clone();
                         }
                     }
@@ -20994,6 +21684,11 @@ fn apply_post_agg_stages_columnar(
                     .iter()
                     .map(|tc| cols.iter().position(|c| c == tc))
                     .collect();
+                if !post_budget
+                    .charge(synthetic.table_stage_bytes(rows.iter().map(|(r, _)| r), &col_indices))
+                {
+                    return Ok(None);
+                }
                 rows = rows
                     .into_iter()
                     .map(|(row, budget)| {
@@ -21012,7 +21707,7 @@ fn apply_post_agg_stages_columnar(
                 cols = target_cols.clone();
             }
             PipeStage::Prevalence { field, conditions } => {
-                let prevalence_now_ms = prevalence_query_now_ms();
+                let prevalence_now_ms = prevalence_snap.effective_now_ms();
                 let mut prev_indices: [Option<usize>; 8] = [None; 8];
                 for (k, &cname) in PREVALENCE_OUTPUT_COLS.iter().enumerate() {
                     if let Some(pos) = cols.iter().position(|c| c == cname) {
@@ -21250,7 +21945,14 @@ fn partition_header_only_stats_segments(
         .map(|s| HeaderOnlySource {
             meta: s.meta(),
             ranges: Some(s.source_type_ranges()),
-            has_metadata_log_source: s.scalar_columns().iter().any(|c| c == "metadata.log_source"),
+            has_metadata_log_source: s.scalar_columns().iter().any(|c| c == "metadata.log_source")
+                && s.col_dtype_masks()
+                    .get("metadata.log_source")
+                    .is_none_or(|&m| m == crate::storage::reader::DTYPE_BIT_STRING)
+                && s.footer()
+                    .stripes
+                    .iter()
+                    .all(|st| st.row_count == 0 || stripe_has_string_metadata_log_source(st)),
             mask_identity: Some((s.file_len(), s.expected_sha256())),
         })
         .collect();
@@ -21297,7 +21999,7 @@ fn partition_header_only_stats_live_segments(
             ranges: None,
             has_metadata_log_source: s
                 .cached_schema()
-                .is_some_and(|sc| sc.scalar_columns.iter().any(|c| c == "metadata.log_source")),
+                .is_some_and(|sc| sc.all_stripes_non_null_string_metadata_log_source),
             mask_identity: if mask_map.is_some_and(|m| m.contains_key(&s.meta().segment_id)) {
                 s.cached_expected_sha256().map(|sha| (s.file_len(), sha))
             } else if mask_map.is_some() {
@@ -21384,7 +22086,9 @@ fn partition_header_only_stats(
         },
         Timechart {
             span_ms: i64,
-            alias: &'a str,
+            aggs: &'a [AggSpec],
+            by: Vec<String>,
+            fields: Vec<HeaderField>,
         },
         TopRare {
             limit: usize,
@@ -21415,16 +22119,47 @@ fn partition_header_only_stats(
         }
         PipeStage::Timechart { span_ms, aggs, by } => {
             if *span_ms <= 0
-                || plan.stages.len() != 1
-                || !by.is_empty()
-                || aggs.len() != 1
-                || !matches!(aggs[0].func, AggFunc::Count)
+                || aggs.is_empty()
+                || !aggs.iter().all(|a| match &a.func {
+                    AggFunc::Count => true,
+                    AggFunc::Min(f) | AggFunc::Max(f) if f == "event_time_ms" => true,
+                    _ => false,
+                })
+            {
+                return HeaderOnlyPartitionOutcome::Fallback;
+            }
+            // Match `gear2_duckdb.rs` `seen_by` deduplication (pre-seeded with `_time_bucket_ms`)
+            // so duplicate `by` columns produce the exact same schema as DuckDB (`NAN-6193`).
+            let mut seen_by: HashSet<&str> = HashSet::with_capacity(by.len() + 1);
+            seen_by.insert("_time_bucket_ms");
+            let mut dedup_by = Vec::with_capacity(by.len());
+            let mut fields = Vec::with_capacity(by.len());
+            let mut used_lower: HashSet<String> = HashSet::with_capacity(by.len() + aggs.len() + 1);
+            used_lower.insert("_time_bucket_ms".to_string());
+            for b in by {
+                if !seen_by.insert(b.as_str()) {
+                    continue;
+                }
+                let Some(hf) = parse_header_only_field(b) else {
+                    return HeaderOnlyPartitionOutcome::Fallback;
+                };
+                if !used_lower.insert(b.to_ascii_lowercase()) {
+                    return HeaderOnlyPartitionOutcome::Fallback;
+                }
+                dedup_by.push(b.clone());
+                fields.push(hf);
+            }
+            if aggs
+                .iter()
+                .any(|a| !used_lower.insert(a.alias.to_ascii_lowercase()))
             {
                 return HeaderOnlyPartitionOutcome::Fallback;
             }
             HeaderKind::Timechart {
                 span_ms: *span_ms,
-                alias: aggs[0].alias.as_str(),
+                aggs,
+                by: dedup_by,
+                fields,
             }
         }
         PipeStage::Top {
@@ -21476,18 +22211,37 @@ fn partition_header_only_stats(
     };
 
     let group_fields: &[HeaderField] = match &kind {
-        HeaderKind::Stats { fields, .. } | HeaderKind::TopRare { fields, .. } => fields,
-        HeaderKind::Timechart { .. } => &[],
+        HeaderKind::Stats { fields, .. }
+        | HeaderKind::Timechart { fields, .. }
+        | HeaderKind::TopRare { fields, .. } => fields,
     };
     let timechart_span_ms: Option<i64> = match &kind {
         HeaderKind::Timechart { span_ms, .. } => Some(*span_ms),
         _ => None,
     };
-    let needs_time_extrema = matches!(
-        &kind,
-        HeaderKind::Stats { aggs, .. }
-            if aggs.iter().any(|a| !matches!(a.func, AggFunc::Count))
-    );
+    let needs_time_extrema = match &kind {
+        HeaderKind::Stats { aggs, .. } | HeaderKind::Timechart { aggs, .. } => {
+            aggs.iter().any(|a| !matches!(a.func, AggFunc::Count))
+        }
+        HeaderKind::TopRare { .. } => false,
+    };
+    let build_key =
+        |bucket_ms: Option<i64>, class_uid: u32, st_name: Option<&str>| -> Vec<TypedCell> {
+            let mut key =
+                Vec::with_capacity(usize::from(bucket_ms.is_some()) + group_fields.len());
+            if let Some(b) = bucket_ms {
+                key.push(TypedCell::I64(b));
+            }
+            for hf in group_fields {
+                key.push(match hf {
+                    HeaderField::ClassUid => TypedCell::I64(class_uid as i64),
+                    HeaderField::SourceType | HeaderField::MetadataLogSource => {
+                        TypedCell::Str(st_name.expect("validated above").to_string())
+                    }
+                });
+            }
+            key
+        };
     let needs_metadata_log_source = pmf.uses_metadata_log_source
         || group_fields.contains(&HeaderField::MetadataLogSource);
     let needs_source_type_name = group_fields.contains(&HeaderField::SourceType)
@@ -21642,20 +22396,7 @@ fn partition_header_only_stats(
             } else {
                 None
             };
-            let key: Vec<TypedCell> = if let Some(bucket_ms) = single_bucket_ms {
-                vec![TypedCell::I64(bucket_ms)]
-            } else {
-                group_fields
-                    .iter()
-                    .map(|hf| match hf {
-                        HeaderField::ClassUid => TypedCell::I64(meta.class_uid as i64),
-                        HeaderField::SourceType => {
-                            TypedCell::Str(single_st_name.expect("validated above").to_string())
-                        }
-                        HeaderField::MetadataLogSource => unreachable!(),
-                    })
-                    .collect()
-            };
+            let key = build_key(single_bucket_ms, meta.class_uid, single_st_name);
             groups
                 .entry(key)
                 .or_insert(HeaderGroupAcc {
@@ -21670,17 +22411,7 @@ fn partition_header_only_stats(
         }
 
         if !needs_per_stid {
-            let key: Vec<TypedCell> = if let Some(bucket_ms) = single_bucket_ms {
-                vec![TypedCell::I64(bucket_ms)]
-            } else {
-                group_fields
-                    .iter()
-                    .map(|hf| match hf {
-                        HeaderField::ClassUid => TypedCell::I64(meta.class_uid as i64),
-                        HeaderField::SourceType | HeaderField::MetadataLogSource => unreachable!(),
-                    })
-                    .collect()
-            };
+            let key = build_key(single_bucket_ms, meta.class_uid, None);
             groups
                 .entry(key)
                 .or_insert(HeaderGroupAcc {
@@ -21774,19 +22505,7 @@ fn partition_header_only_stats(
                 continue;
             }
             for (st_name, cnt) in pending {
-                let key: Vec<TypedCell> = if let Some(bucket_ms) = single_bucket_ms {
-                    vec![TypedCell::I64(bucket_ms)]
-                } else {
-                    group_fields
-                        .iter()
-                        .map(|hf| match hf {
-                            HeaderField::ClassUid => TypedCell::I64(meta.class_uid as i64),
-                            HeaderField::SourceType | HeaderField::MetadataLogSource => {
-                                TypedCell::Str(st_name.to_string())
-                            }
-                        })
-                        .collect()
-                };
+                let key = build_key(single_bucket_ms, meta.class_uid, Some(st_name));
                 groups
                     .entry(key)
                     .or_insert(HeaderGroupAcc {
@@ -21820,7 +22539,11 @@ fn partition_header_only_stats(
         return HeaderOnlyPartitionOutcome::Fallback;
     }
 
-    if needs_time_extrema && total_authorized_rows == 0 && group_fields.is_empty() {
+    if needs_time_extrema
+        && total_authorized_rows == 0
+        && group_fields.is_empty()
+        && timechart_span_ms.is_none()
+    {
         // Match Tier-B's exact null/empty behavior for ungrouped `min`/`max` over zero rows.
         return HeaderOnlyPartitionOutcome::Fallback;
     }
@@ -21864,17 +22587,28 @@ fn partition_header_only_stats(
             };
             (cols, rows)
         }
-        HeaderKind::Timechart { alias, .. } => {
-            let cols = vec!["_time_bucket_ms".to_string(), alias.to_string()];
+        HeaderKind::Timechart { aggs, by, .. } => {
+            let mut cols = Vec::with_capacity(1 + by.len() + aggs.len());
+            cols.push("_time_bucket_ms".to_string());
+            cols.extend(by.iter().cloned());
+            cols.extend(aggs.iter().map(|a| a.alias.clone()));
             let mut rows: Vec<Vec<TypedCell>> = groups
                 .into_iter()
                 .filter(|(_, acc)| acc.count > 0)
                 .map(|(mut key, acc)| {
-                    key.push(TypedCell::I64(acc.count as i64));
+                    for a in aggs {
+                        let cell = match &a.func {
+                            AggFunc::Count => TypedCell::I64(acc.count as i64),
+                            AggFunc::Min(_) => TypedCell::I64(acc.min_time_ms),
+                            AggFunc::Max(_) => TypedCell::I64(acc.max_time_ms),
+                            _ => unreachable!(),
+                        };
+                        key.push(cell);
+                    }
                     key
                 })
                 .collect();
-            sort_rows_by_group_key(&mut rows, 1);
+            sort_rows_by_group_key(&mut rows, 1 + by.len());
             (cols, rows)
         }
         HeaderKind::TopRare {
@@ -22543,6 +23277,13 @@ static TEST_SEG_RAW_FILTER_PRUNED: AtomicU64 = AtomicU64::new(0);
 static TEST_STRIPE_ZONE_MAP_PRUNED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_STRIPE_FUSE_PRUNED: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    /// Group-bys this thread handed to DuckDB on a predicted group count.
+    static TEST_GROUP_BY_LEFT_EARLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Stands in for `NANO_GEAR1_EARLY_DUCKDB_ESCALATION=0` on this thread.
+    static TEST_EARLY_ESCALATION_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 #[cfg(test)]
 static TEST_STRIPE_FUSE_PROVEN_TRUE: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
@@ -24130,6 +24871,66 @@ fn execute_gear1_grouped_agg(
     )
 }
 
+/// Stripes in the first window of a group-by that may be handed to DuckDB early.
+const GROUP_PROBE_STRIPES: usize = 32;
+/// Fewest groups the first windows must hold before their growth is trusted as a sign.
+const GROUP_PROBE_MIN_GROUPS: usize = 4_096;
+
+/// Predicts how many groups `total_rows` rows will form, given that `rows` rows formed `groups`.
+///
+/// Models keys as equally common: `n` rows drawn from `d` keys hit `d * (1 - exp(-n / d))` of
+/// them. Real keys are skewed, which makes this guess low, so it errs toward staying in Gear-1.
+fn predict_group_count(rows: usize, groups: usize, total_rows: f64) -> f64 {
+    let (n, g) = (rows as f64, groups as f64);
+    if groups == 0 || total_rows <= n {
+        return g;
+    }
+    let seen = |d: f64, n: f64| -d * (-n / d).exp_m1();
+    let (mut lo, mut hi) = (g, 1e15_f64);
+    if seen(hi, n) <= g {
+        return total_rows;
+    }
+    for _ in 0..80 {
+        let mid = (lo * hi).sqrt();
+        if seen(mid, n) < g {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    seen(lo, total_rows).max(g)
+}
+
+/// `NANO_GEAR1_EARLY_DUCKDB_ESCALATION` (default on): whether a group-by may move to DuckDB on a
+/// predicted group count. `false`, `0`, `no` or `off` makes it wait until it passes the cap.
+fn early_duckdb_escalation_enabled(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("false" | "0" | "no" | "off")
+    )
+}
+
+/// Whether a group-by that is about to pass the Gear-1 group cap may move to DuckDB before it gets
+/// there. The result is the same either way; the exclusions match [`high_state_agg_bypass_plan`]:
+/// `list()` and prevalence need Gear-1, and DuckDB must be able to run every stage.
+fn may_leave_gear1_early(
+    plan: &OptimizedNplPlan,
+    core_idx: usize,
+    mode: &GroupedAggMode<'_>,
+    rbac: &RbacScope,
+) -> bool {
+    let GroupedAggMode::Stats { aggs, by } = mode else {
+        return false;
+    };
+    !by.is_empty()
+        && rbac.segment_row_masks.is_none()
+        && !aggs.iter().any(|a| agg_contains_list(&a.func))
+        && !plan.stages[..core_idx]
+            .iter()
+            .any(|stage| matches!(stage, PipeStage::Prevalence { .. }))
+        && crate::query::gear2_duckdb::plan_supported_by_gear2_duckdb(plan)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
     plan: &OptimizedNplPlan,
@@ -24163,16 +24964,26 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
         prevalence: prevalence_snap,
-        now_ms: prevalence_query_now_ms(),
+        now_ms: prevalence_snap.effective_now_ms(),
     };
 
     let top_count_agg = [AggSpec {
         func: AggFunc::Count,
         alias: "count".to_string(),
     }];
+    let dedup_tc_by: Vec<String>;
     let (aggs, by_fields, timechart_span): (&[AggSpec], &[String], Option<i64>) = match &mode {
         GroupedAggMode::Stats { aggs, by } => (aggs, by, None),
-        GroupedAggMode::Timechart { span_ms, aggs, by } => (aggs, by, Some(*span_ms)),
+        GroupedAggMode::Timechart { span_ms, aggs, by } => {
+            let mut seen_by: HashSet<&str> = HashSet::with_capacity(by.len() + 1);
+            seen_by.insert("_time_bucket_ms");
+            dedup_tc_by = by
+                .iter()
+                .filter(|b| seen_by.insert(b.as_str()))
+                .cloned()
+                .collect();
+            (aggs, &dedup_tc_by, Some(*span_ms))
+        }
         GroupedAggMode::TopRare { fields, .. } => (&top_count_agg, fields, None),
     };
 
@@ -24367,6 +25178,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
     // `infer_arrow_col_specs`'s `saw_str` rule across all segments) so seed groups are NEVER
     // dropped or collapsed to NULL and remainder groups match Gear-2 parity!
     let key_strategy = if let Some(ref seed) = header_seed {
+        let key_by_offset = usize::from(timechart_span.is_some());
         let seed_compatible = seed
             .groups
             .iter()
@@ -24385,8 +25197,12 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                 KeyStrategy::SingleI64Timechart => {
                     key.len() == 1 && matches!(key[0], TypedCell::I64(_))
                 }
+                KeyStrategy::TimechartSingleStr => {
+                    key.len() == 2
+                        && matches!(key[0], TypedCell::I64(_))
+                        && matches!(key[1], TypedCell::Str(_))
+                }
                 KeyStrategy::General => true,
-                KeyStrategy::TimechartSingleStr => false,
             });
         for (key, acc) in &seed.groups {
             if acc.count == 0 {
@@ -24394,10 +25210,12 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
             }
             for (col_idx, cell) in key.iter().enumerate() {
                 if matches!(cell, TypedCell::Str(_)) {
-                    if let Some(sp) = by_specs.get_mut(col_idx) {
-                        if !matches!(sp.dtype, DataType::Utf8) || sp.nullable {
-                            sp.dtype = DataType::Utf8;
-                            sp.nullable = false;
+                    if let Some(by_idx) = col_idx.checked_sub(key_by_offset) {
+                        if let Some(sp) = by_specs.get_mut(by_idx) {
+                            if !matches!(sp.dtype, DataType::Utf8) || sp.nullable {
+                                sp.dtype = DataType::Utf8;
+                                sp.nullable = false;
+                            }
                         }
                     }
                 }
@@ -24420,9 +25238,24 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
         _ => false,
     });
     let tier_a5_needs_time_extrema = !all_aggs_are_count;
+    // Detect `<pure_meta> AND (<by_col> != "")` on single-string count-only stats (e.g.
+    // `src_endpoint.location.country!="" | stats count() by src_endpoint.location.country`) so
+    // `prefetch_col_window` coalesces multi-stripe wave reads on `COL_PREFETCH_POOL` and `run_one`
+    // evaluates the filter + dict-count in a single zero-`hits`-alloc pass (`NAN-6193`).
+    let non_empty_single_str_meta: Option<(FilterExpr, PureMetaFilter)> = if !has_prefix
+        && !plan.scan_all_text
+        && all_aggs_are_count
+        && matches!(key_strategy, KeyStrategy::SingleStr)
+        && !by_specs[0].name.contains("[]")
+    {
+        split_pure_meta_and_non_empty_field(&plan.scan_filter, &by_specs[0].name)
+    } else {
+        None
+    };
     let two_phase = StripeFilterTwoPhase::from_compiled(compiled);
     let escalated = AtomicBool::new(false);
 
+    let filter_quota = FilterCacheQuota::for_batches(&batches);
     let total_est_stripes: usize = match (&batches, &precollected_open) {
         (_, Some((tasks, _))) => tasks.len(),
         (SegmentBatchSource::Lazy { segments, .. }, None) => segments
@@ -24431,7 +25264,6 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
             .sum(),
         (SegmentBatchSource::Open(segs), None) => segs.iter().map(|s| s.footer().stripes.len()).sum(),
     };
-    let cache_stripe_filters = total_est_stripes <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
 
     // Dense global 1D timechart template (`T1.5`) when `SingleI64Timechart` has finite bounded
     // buckets (`<= 4,096`), eliminating hashing across Rayon thread-local accumulators!
@@ -24555,7 +25387,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                     }
                 }
             }
-            KeyStrategy::General => {
+            KeyStrategy::General | KeyStrategy::TimechartSingleStr => {
                 for (key, acc) in seed.groups {
                     if acc.count == 0 {
                         continue;
@@ -24572,17 +25404,26 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                     );
                 }
             }
-            KeyStrategy::TimechartSingleStr => {}
         }
     }
 
+    let early_escalation_on = early_duckdb_escalation_enabled(
+        std::env::var("NANO_GEAR1_EARLY_DUCKDB_ESCALATION").ok().as_deref(),
+    );
+    #[cfg(test)]
+    let early_escalation_on = early_escalation_on && !TEST_EARLY_ESCALATION_OFF.with(|c| c.get());
+    // Rows seeded from headers were not scanned, so they say nothing about the scan ahead.
+    let leave_early = global_acc.rows_matched == 0
+        && total_est_stripes > GROUP_PROBE_STRIPES * 2
+        && early_escalation_on
+        && may_leave_gear1_early(plan, core_idx, &mode, rbac);
+    // Stripes of finished batches, counting pruned ones, to scale what was seen to the whole scan.
+    let stripes_behind = AtomicUsize::new(0);
     let process_batch = |segments: &[Arc<SegmentReader>],
                          tasks: &[StripeTask],
                          seg_ord_base: usize,
                          global_acc: &mut ThreadLocalAgg|
      -> Result<bool> {
-        let batch_cache_filters =
-            cache_stripe_filters && tasks.len() <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
         let run_one = |task: &StripeTask,
                        wave_filters: &HashMap<(usize, u32), Arc<StripeFilters>>,
                        wave_col_prefetch: &HashMap<usize, PrefetchedStripeRanges>|
@@ -24624,7 +25465,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                 compiled,
                 task,
                 Some(wave_filters),
-                batch_cache_filters,
+                &filter_quota,
                 meta_proven_true,
             )? {
                 StripeFilterProbeOutcome::Pruned => {
@@ -24708,11 +25549,47 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                 }
                 KeyStrategy::SingleStr
                     if can_use_stripe_time_extrema
-                        && matches!(by_specs[0].name.as_str(), "source_type" | "_source_type") =>
+                        && matches!(
+                            by_specs[0].name.as_str(),
+                            "source_type" | "_source_type" | "metadata.log_source"
+                        ) =>
                 {
-                    if let Some(single_src) = stripe_single_source_type(seg, s_dir) {
-                        let mut map = HashMap::with_capacity(1);
-                        map.insert(single_src.to_string(), make_header_slots());
+                    let req_mls = by_specs[0].name == "metadata.log_source";
+                    if let Some(src_counts) = stripe_header_source_counts(
+                        seg,
+                        s_dir,
+                        task,
+                        rbac,
+                        req_mls,
+                        tier_a5_needs_time_extrema,
+                        eval_count,
+                    ) {
+                        let mut map: HashMap<String, InlineAggSlots> =
+                            HashMap::with_capacity(src_counts.len());
+                        for (src_name, cnt) in src_counts {
+                            if let Some(existing) = map.get_mut(src_name) {
+                                for s in existing.iter_mut() {
+                                    if let AggSlot::Count(c) = s {
+                                        *c += cnt;
+                                    }
+                                }
+                            } else {
+                                let slots: InlineAggSlots = aggs
+                                    .iter()
+                                    .map(|a| match &a.func {
+                                        AggFunc::Count => AggSlot::Count(cnt),
+                                        AggFunc::Min(f) if f == "event_time_ms" => {
+                                            AggSlot::Min(Some(TypedCell::I64(s_dir.min_event_time_ms)))
+                                        }
+                                        AggFunc::Max(f) if f == "event_time_ms" => {
+                                            AggSlot::Max(Some(TypedCell::I64(s_dir.max_event_time_ms)))
+                                        }
+                                        _ => unreachable!(),
+                                    })
+                                    .collect();
+                                map.insert(src_name.to_string(), slots);
+                            }
+                        }
                         if let Some(t) = telemetry {
                             t.record_stripe(eval_count as u64, 0);
                         }
@@ -24727,46 +25604,110 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                     }
                 }
                 KeyStrategy::General
-                    if can_use_stripe_time_extrema
-                        && timechart_span.is_none()
-                        && !by_specs.is_empty() =>
+                    if can_use_stripe_time_extrema && !by_specs.is_empty() =>
                 {
-                    let mut cells = Vec::with_capacity(by_specs.len());
-                    let mut all_const = true;
-                    for sp in &by_specs {
-                        match sp.name.as_str() {
-                            "class_uid" | "_class_uid" => {
-                                cells.push(TypedCell::I64(seg.class_uid() as i64));
+                    let tc_bucket_ok: Option<Option<i64>> = match timechart_span {
+                        None => Some(None),
+                        Some(span_ms) => {
+                            if s_dir.row_count > 0 && s_dir.min_event_time_ms <= s_dir.max_event_time_ms {
+                                let lo_b = timechart_bucket_ms(s_dir.min_event_time_ms, span_ms);
+                                let hi_b = timechart_bucket_ms(s_dir.max_event_time_ms, span_ms);
+                                (lo_b == hi_b).then_some(Some(lo_b))
+                            } else {
+                                None
                             }
-                            "source_type" | "_source_type" => {
-                                if let Some(st) = stripe_single_source_type(seg, s_dir) {
-                                    cells.push(TypedCell::Str(st.to_string()));
-                                } else {
-                                    all_const = false;
-                                    break;
+                        }
+                    };
+                    if let Some(bucket_opt) = tc_bucket_ok {
+                        let parsed_fields: Option<Vec<HeaderField>> = by_specs
+                            .iter()
+                            .map(|sp| parse_header_only_field(&sp.name))
+                            .collect();
+                        if let Some(hfields) = parsed_fields {
+                            let needs_src = hfields.iter().any(|f| {
+                                matches!(
+                                    f,
+                                    HeaderField::SourceType | HeaderField::MetadataLogSource
+                                )
+                            });
+                            let req_mls = hfields
+                                .iter()
+                                .any(|f| matches!(f, HeaderField::MetadataLogSource));
+                            let src_counts_opt: Option<Vec<(&str, u64)>> = if needs_src {
+                                stripe_header_source_counts(
+                                    seg,
+                                    s_dir,
+                                    task,
+                                    rbac,
+                                    req_mls,
+                                    tier_a5_needs_time_extrema,
+                                    eval_count,
+                                )
+                            } else {
+                                Some(vec![("", eval_count as u64)])
+                            };
+                            if let Some(src_counts) = src_counts_opt {
+                                let mut map: HashMap<GroupKey, InlineAggSlots> =
+                                    HashMap::with_capacity(src_counts.len());
+                                for (src_name, cnt) in src_counts {
+                                    let mut cells = Vec::with_capacity(
+                                        usize::from(bucket_opt.is_some()) + hfields.len(),
+                                    );
+                                    if let Some(b) = bucket_opt {
+                                        cells.push(TypedCell::I64(b));
+                                    }
+                                    for hf in &hfields {
+                                        cells.push(match hf {
+                                            HeaderField::ClassUid => {
+                                                TypedCell::I64(seg.class_uid() as i64)
+                                            }
+                                            HeaderField::SourceType
+                                            | HeaderField::MetadataLogSource => {
+                                                TypedCell::Str(src_name.to_string())
+                                            }
+                                        });
+                                    }
+                                    let gk = group_key_from_cells(cells);
+                                    if let Some(existing) = map.get_mut(&gk) {
+                                        for s in existing.iter_mut() {
+                                            if let AggSlot::Count(c) = s {
+                                                *c += cnt;
+                                            }
+                                        }
+                                    } else {
+                                        let slots: InlineAggSlots = aggs
+                                            .iter()
+                                            .map(|a| match &a.func {
+                                                AggFunc::Count => AggSlot::Count(cnt),
+                                                AggFunc::Min(f) if f == "event_time_ms" => {
+                                                    AggSlot::Min(Some(TypedCell::I64(
+                                                        s_dir.min_event_time_ms,
+                                                    )))
+                                                }
+                                                AggFunc::Max(f) if f == "event_time_ms" => {
+                                                    AggSlot::Max(Some(TypedCell::I64(
+                                                        s_dir.max_event_time_ms,
+                                                    )))
+                                                }
+                                                _ => unreachable!(),
+                                            })
+                                            .collect();
+                                        map.insert(gk, slots);
+                                    }
                                 }
-                            }
-                            _ => {
-                                all_const = false;
-                                break;
+                                if let Some(t) = telemetry {
+                                    t.record_stripe(eval_count as u64, 0);
+                                }
+                                return Ok(StripeAggOutput {
+                                    pruned_fuse: false,
+                                    aborted: false,
+                                    rows_evaluated: eval_count,
+                                    rows_matched: eval_count,
+                                    local_charged_bytes: 0,
+                                    partial: StripePartialAgg::General(map),
+                                });
                             }
                         }
-                    }
-                    if all_const {
-                        let gk = group_key_from_cells(cells);
-                        let mut map = HashMap::with_capacity(1);
-                        map.insert(gk, make_header_slots());
-                        if let Some(t) = telemetry {
-                            t.record_stripe(eval_count as u64, 0);
-                        }
-                        return Ok(StripeAggOutput {
-                            pruned_fuse: false,
-                            aborted: false,
-                            rows_evaluated: eval_count,
-                            rows_matched: eval_count,
-                            local_charged_bytes: 0,
-                            partial: StripePartialAgg::General(map),
-                        });
                     }
                 }
                 KeyStrategy::SingleI64Timechart if can_use_stripe_time_extrema => {
@@ -24795,13 +25736,82 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                         }
                     }
                 }
-                KeyStrategy::TimechartSingleStr if all_aggs_are_count => {
+                KeyStrategy::TimechartSingleStr if all_aggs_are_count || can_use_stripe_time_extrema => {
                     if let Some(span_ms) = timechart_span {
                         if s_dir.row_count > 0 && s_dir.min_event_time_ms <= s_dir.max_event_time_ms {
                             let lo_b = timechart_bucket_ms(s_dir.min_event_time_ms, span_ms);
                             let hi_b = timechart_bucket_ms(s_dir.max_event_time_ms, span_ms);
                             if lo_b == hi_b {
                                 let key_field = &by_specs[0].name;
+                                // 0-column-read Tier-A.5 for single-bucket `timechart ... by
+                                // source_type | metadata.log_source` (single- or multi-source!).
+                                if can_use_stripe_time_extrema
+                                    && matches!(
+                                        key_field.as_str(),
+                                        "source_type" | "_source_type" | "metadata.log_source"
+                                    )
+                                {
+                                    let req_mls = key_field == "metadata.log_source";
+                                    if let Some(src_counts) = stripe_header_source_counts(
+                                        seg,
+                                        s_dir,
+                                        task,
+                                        rbac,
+                                        req_mls,
+                                        tier_a5_needs_time_extrema,
+                                        eval_count,
+                                    ) {
+                                        let mut map: HashMap<GroupKey, InlineAggSlots> =
+                                            HashMap::with_capacity(src_counts.len());
+                                        for (src_name, cnt) in src_counts {
+                                            let gk = GroupKey::Two(
+                                                TypedCell::I64(lo_b),
+                                                TypedCell::Str(src_name.to_string()),
+                                            );
+                                            if let Some(existing) = map.get_mut(&gk) {
+                                                for s in existing.iter_mut() {
+                                                    if let AggSlot::Count(c) = s {
+                                                        *c += cnt;
+                                                    }
+                                                }
+                                            } else {
+                                                let slots: InlineAggSlots = aggs
+                                                    .iter()
+                                                    .map(|a| match &a.func {
+                                                        AggFunc::Count => AggSlot::Count(cnt),
+                                                        AggFunc::Min(f) if f == "event_time_ms" => {
+                                                            AggSlot::Min(Some(TypedCell::I64(
+                                                                s_dir.min_event_time_ms,
+                                                            )))
+                                                        }
+                                                        AggFunc::Max(f) if f == "event_time_ms" => {
+                                                            AggSlot::Max(Some(TypedCell::I64(
+                                                                s_dir.max_event_time_ms,
+                                                            )))
+                                                        }
+                                                        _ => unreachable!(),
+                                                    })
+                                                    .collect();
+                                                map.insert(gk, slots);
+                                            }
+                                        }
+                                        if let Some(t) = telemetry {
+                                            t.record_stripe(eval_count as u64, 0);
+                                        }
+                                        return Ok(StripeAggOutput {
+                                            pruned_fuse: false,
+                                            aborted: false,
+                                            rows_evaluated: eval_count,
+                                            rows_matched: eval_count,
+                                            local_charged_bytes: 0,
+                                            partial: StripePartialAgg::General(map),
+                                        });
+                                    }
+                                }
+                                if !all_aggs_are_count {
+                                    // Non-count timechart over non-header column falls through to
+                                    // Phase A/B.
+                                } else {
                                 let single_src = segment_single_source_type(seg).map(str::to_string);
                                 let mut by_batch = StripeBatch {
                                     stripe_idx: s_dir.stripe_idx,
@@ -24975,11 +25985,257 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                     local_charged_bytes: 0,
                                     partial: StripePartialAgg::General(map),
                                 });
+                                }
                             }
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Fused wave-prefetched single-pass fast path for `<pure_meta> AND (<col> != "") | stats
+        // count() by <col>` (e.g. `src_endpoint.location.country!="" | stats count() by
+        // src_endpoint.location.country`): consumes coalesced `wave_col_prefetch` on
+        // `COL_PREFETCH_POOL` and tallies non-empty values directly without allocating a `hits:
+        // Vec<u32>` or doing unprefetched per-stripe Phase-A GCS Range GETs (`NAN-6193`).
+        if !filter_proven_true && eval_count > 0 {
+            if let Some((ref rem_filter, ref rem_pmf)) = non_empty_single_str_meta {
+                let key_field = &by_specs[0].name;
+                if can_use_fused_non_empty_single_str_stripe(
+                    key_field, rem_filter, rem_pmf, compiled, seg, s_dir, task,
+                ) {
+                    let single_src = segment_single_source_type(seg).map(str::to_string);
+                    let mut by_batch = StripeBatch {
+                        stripe_idx: s_dir.stripe_idx,
+                        row_start: s_dir.row_start,
+                        row_count,
+                        columns: BTreeMap::new(),
+                    };
+                    let by_only = [key_field.clone()];
+                    load_extra_projection_columns_with_prefetch(
+                        seg,
+                        s_dir,
+                        &by_only,
+                        single_src.as_deref(),
+                        wave_col_prefetch.get(&task.seg_idx),
+                        &mut by_batch,
+                    )?;
+                    let empty_arrays = HashMap::new();
+                    let by_view = SegmentStripeView::new(
+                        &by_batch,
+                        &empty_arrays,
+                        seg.ocsf_version(),
+                        seg.class_uid(),
+                        single_src.as_deref(),
+                        by_only.iter().cloned(),
+                    );
+                    let mut local_charged_bytes = 0usize;
+                    let mut matched_rows = 0usize;
+                    let partial = if let Some((ips, presence)) =
+                        by_view.resolve_direct_ipv4(key_field)
+                    {
+                        let all_present = presence.all_true();
+                        let mut ip_counts: HashMap<u64, u64> = HashMap::new();
+                        let mut aborted_cap = false;
+                        let mut visit_ip = |r: usize| -> bool {
+                            if (all_present || presence.get(r)) && r < ips.len() {
+                                matched_rows += 1;
+                                let k = (1u64 << 32) | (ips[r] as u64);
+                                if let Some(c) = ip_counts.get_mut(&k) {
+                                    *c += 1;
+                                } else if ip_counts.len() >= max_groups {
+                                    return false;
+                                } else {
+                                    local_charged_bytes = local_charged_bytes
+                                        .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES);
+                                    if !heap_budget.charge(GEAR1_FIXED_GROUP_ENTRY_BYTES) {
+                                        return false;
+                                    }
+                                    ip_counts.insert(k, 1);
+                                }
+                            }
+                            true
+                        };
+                        if let Some(ref active) = task.active_rows {
+                            for &r in active {
+                                if !visit_ip(r as usize) {
+                                    aborted_cap = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            for r in 0..row_count {
+                                if !visit_ip(r) {
+                                    aborted_cap = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if aborted_cap {
+                            heap_budget.release(local_charged_bytes);
+                            escalated.store(true, Ordering::Relaxed);
+                            return Ok(make_empty(false, true, eval_count));
+                        }
+                        let mut ip_map = HashMap::with_capacity(ip_counts.len());
+                        for (k, cnt) in ip_counts {
+                            ip_map.insert(k, aggs.iter().map(|_| AggSlot::Count(cnt)).collect());
+                        }
+                        StripePartialAgg::SingleOptIpv4(ip_map)
+                    } else if let Some(const_str) = by_view.resolve_constant_scalar(key_field) {
+                        let mut map = HashMap::new();
+                        if !const_str.is_empty() {
+                            matched_rows = eval_count;
+                            map.insert(
+                                const_str.to_string(),
+                                aggs.iter()
+                                    .map(|_| AggSlot::Count(eval_count as u64))
+                                    .collect(),
+                            );
+                        }
+                        StripePartialAgg::SingleStr(map)
+                    } else if let Some((dict, codes, presence)) = by_view
+                        .resolve_direct_dict_string(key_field)
+                        .filter(|(_, codes, _)| codes.len() >= row_count)
+                    {
+                        let mut counts = vec![0u64; dict.len()];
+                        let all_present = presence.all_true();
+                        if let Some(ref active) = task.active_rows {
+                            if all_present {
+                                for &r in active {
+                                    if let Some(slot) = counts.get_mut(codes[r as usize] as usize) {
+                                        *slot += 1;
+                                    }
+                                }
+                            } else {
+                                for &r in active {
+                                    let ri = r as usize;
+                                    if presence.get(ri) {
+                                        if let Some(slot) = counts.get_mut(codes[ri] as usize) {
+                                            *slot += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if all_present {
+                            for &c in codes.iter().take(row_count) {
+                                if let Some(slot) = counts.get_mut(c as usize) {
+                                    *slot += 1;
+                                }
+                            }
+                        } else {
+                            for (r, &c) in codes.iter().enumerate().take(row_count) {
+                                if presence.get(r) {
+                                    if let Some(slot) = counts.get_mut(c as usize) {
+                                        *slot += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let mut map: HashMap<String, InlineAggSlots> = HashMap::new();
+                        let mut aborted_cap = false;
+                        for (code_idx, &cnt) in counts.iter().enumerate() {
+                            if cnt == 0 || dict[code_idx].is_empty() {
+                                continue;
+                            }
+                            matched_rows += cnt as usize;
+                            let val = &dict[code_idx];
+                            if let Some(slots) = map.get_mut(val.as_str()) {
+                                for s in slots.iter_mut() {
+                                    if let AggSlot::Count(c) = s {
+                                        *c += cnt;
+                                    }
+                                }
+                            } else {
+                                if map.len() >= max_groups {
+                                    aborted_cap = true;
+                                    break;
+                                }
+                                let charge = val.len().saturating_add(48);
+                                local_charged_bytes = local_charged_bytes.saturating_add(charge);
+                                if !heap_budget.charge(charge) {
+                                    aborted_cap = true;
+                                    break;
+                                }
+                                map.insert(
+                                    val.clone(),
+                                    aggs.iter().map(|_| AggSlot::Count(cnt)).collect(),
+                                );
+                            }
+                        }
+                        if aborted_cap {
+                            heap_budget.release(local_charged_bytes);
+                            escalated.store(true, Ordering::Relaxed);
+                            return Ok(make_empty(false, true, eval_count));
+                        }
+                        StripePartialAgg::SingleStr(map)
+                    } else {
+                        let mut str_counts: HashMap<String, u64> = HashMap::new();
+                        let mut aborted_cap = false;
+                        let mut visit_row = |r: usize| -> bool {
+                            let cow = by_view.resolve_scalar_cow(key_field, r);
+                            if cow.is_empty() {
+                                return true;
+                            }
+                            matched_rows += 1;
+                            if let Some(c) = str_counts.get_mut(cow.as_ref()) {
+                                *c += 1;
+                            } else {
+                                let charge = cow.len().saturating_add(48);
+                                if str_counts.len() >= max_groups {
+                                    return false;
+                                }
+                                local_charged_bytes = local_charged_bytes.saturating_add(charge);
+                                if !heap_budget.charge(charge) {
+                                    return false;
+                                }
+                                str_counts.insert(cow.into_owned(), 1);
+                            }
+                            true
+                        };
+                        if let Some(ref active) = task.active_rows {
+                            for &r in active {
+                                if !visit_row(r as usize) {
+                                    aborted_cap = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            for r in 0..row_count {
+                                if !visit_row(r) {
+                                    aborted_cap = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if aborted_cap {
+                            heap_budget.release(local_charged_bytes);
+                            escalated.store(true, Ordering::Relaxed);
+                            return Ok(make_empty(false, true, eval_count));
+                        }
+                        let mut map = HashMap::with_capacity(str_counts.len());
+                        for (s, cnt) in str_counts {
+                            map.insert(s, aggs.iter().map(|_| AggSlot::Count(cnt)).collect());
+                        }
+                        StripePartialAgg::SingleStr(map)
+                    };
+                    if let Some(t) = telemetry {
+                        let decomp = estimate_stripe_decompressed_bytes(
+                            s_dir,
+                            &by_batch,
+                            &empty_arrays,
+                        );
+                        t.record_stripe(eval_count as u64, decomp);
+                    }
+                    return Ok(StripeAggOutput {
+                        pruned_fuse: false,
+                        aborted: false,
+                        rows_evaluated: eval_count,
+                        rows_matched: matched_rows,
+                        local_charged_bytes,
+                        partial,
+                    });
+                }
             }
         }
 
@@ -26661,7 +27917,13 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
         })
     };
 
+        let batch_stripes = if precollected_open.is_some() {
+            tasks.len()
+        } else {
+            segments.iter().map(|s| s.footer().stripes.len()).sum()
+        };
         if tasks.is_empty() {
+            stripes_behind.fetch_add(batch_stripes, Ordering::Relaxed);
             return Ok(false);
         }
         // T2.4 Work-Stealing Wave Elimination:
@@ -26701,7 +27963,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
         } else {
             (64usize, 128usize)
         };
-        let windows: Vec<&[StripeTask]> = if !has_any_fuse_check && !can_prefetch_phase_b_cols {
+        let mut windows: Vec<&[StripeTask]> = if !has_any_fuse_check && !can_prefetch_phase_b_cols {
             vec![tasks]
         } else if can_prefetch_phase_b_cols {
             let mut out = Vec::new();
@@ -26722,6 +27984,15 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
         } else {
             tasks.chunks(64).collect()
         };
+        let probe_first = leave_early
+            && global_acc.stripes_scanned == 0
+            && windows.first().is_some_and(|w| w.len() > GROUP_PROBE_STRIPES);
+        if probe_first {
+            let (probe, rest) = windows[0].split_at(GROUP_PROBE_STRIPES);
+            windows[0] = rest;
+            windows.insert(0, probe);
+        }
+        let mut tasks_done = 0usize;
 
         let prefetch_col_window =
             |window: &[StripeTask]| -> Result<HashMap<usize, PrefetchedStripeRanges>> {
@@ -26733,20 +28004,104 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                 for t in window {
                     let seg = &segments[t.seg_idx];
                     let s_dir = &seg.footer().stripes[t.stripe_idx as usize];
-                    if !stripe_filter_proven_true(plan, pure_meta_filter.as_ref(), seg, s_dir, t) {
+                    let proven_meta =
+                        stripe_filter_proven_true(plan, pure_meta_filter.as_ref(), seg, s_dir, t);
+                    let non_empty_prefetch_ok = !proven_meta
+                        && !t.check_fuse
+                        && non_empty_single_str_meta.as_ref().is_some_and(
+                            |(rem_filter, rem_pmf)| {
+                                can_use_fused_non_empty_single_str_stripe(
+                                    &by_specs[0].name,
+                                    rem_filter,
+                                    rem_pmf,
+                                    compiled,
+                                    seg,
+                                    s_dir,
+                                    t,
+                                )
+                            },
+                        );
+                    if !proven_meta && !non_empty_prefetch_ok {
                         continue;
                     }
-                    // Skip stripes handled with 0 column reads by Tier-A.5 single-bucket timechart.
-                    if matches!(key_strategy, KeyStrategy::SingleI64Timechart)
-                        && all_aggs_are_count_or_time_extrema
-                        && timechart_span.is_some_and(|span_ms| {
+                    // Skip stripes handled with 0 column reads by Tier-A.5 (single-bucket
+                    // timecharts and header-only `source_type` / `metadata.log_source` /
+                    // `class_uid` grouped stats & timecharts).
+                    if proven_meta && !has_prefix && all_aggs_are_count_or_time_extrema {
+                        let eval_n = t
+                            .active_rows
+                            .as_ref()
+                            .map(|v| v.len())
+                            .unwrap_or(s_dir.row_count as usize);
+                        let can_extrema = !tier_a5_needs_time_extrema
+                            || (t.active_rows.is_none()
+                                && s_dir.row_count > 0
+                                && s_dir.min_event_time_ms <= s_dir.max_event_time_ms);
+                        let single_bucket_ok = timechart_span.is_none_or(|span_ms| {
                             s_dir.row_count > 0
                                 && s_dir.min_event_time_ms <= s_dir.max_event_time_ms
                                 && timechart_bucket_ms(s_dir.min_event_time_ms, span_ms)
                                     == timechart_bucket_ms(s_dir.max_event_time_ms, span_ms)
-                        })
-                    {
-                        continue;
+                        });
+                        if eval_n > 0 && can_extrema && single_bucket_ok {
+                            let tier_a5_zero_col = match key_strategy {
+                                KeyStrategy::SingleI64Timechart => true,
+                                KeyStrategy::SingleStr | KeyStrategy::TimechartSingleStr
+                                    if matches!(
+                                        by_specs[0].name.as_str(),
+                                        "source_type" | "_source_type" | "metadata.log_source"
+                                    ) =>
+                                {
+                                    let req_mls = by_specs[0].name == "metadata.log_source";
+                                    stripe_header_source_counts(
+                                        seg,
+                                        s_dir,
+                                        t,
+                                        rbac,
+                                        req_mls,
+                                        tier_a5_needs_time_extrema,
+                                        eval_n,
+                                    )
+                                    .is_some()
+                                }
+                                KeyStrategy::General if !by_specs.is_empty() => {
+                                    by_specs
+                                        .iter()
+                                        .map(|sp| parse_header_only_field(&sp.name))
+                                        .collect::<Option<Vec<HeaderField>>>()
+                                        .is_some_and(|hfields| {
+                                            let needs_src = hfields.iter().any(|f| {
+                                                matches!(
+                                                    f,
+                                                    HeaderField::SourceType
+                                                        | HeaderField::MetadataLogSource
+                                                )
+                                            });
+                                            if !needs_src {
+                                                true
+                                            } else {
+                                                let req_mls = hfields.iter().any(|f| {
+                                                    matches!(f, HeaderField::MetadataLogSource)
+                                                });
+                                                stripe_header_source_counts(
+                                                    seg,
+                                                    s_dir,
+                                                    t,
+                                                    rbac,
+                                                    req_mls,
+                                                    tier_a5_needs_time_extrema,
+                                                    eval_n,
+                                                )
+                                                .is_some()
+                                            }
+                                        })
+                                }
+                                _ => false,
+                            };
+                            if tier_a5_zero_col {
+                                continue;
+                            }
+                        }
                     }
                     let single_src = segment_single_source_type(seg);
                     let single_bucket_tc_str = matches!(key_strategy, KeyStrategy::TimechartSingleStr)
@@ -26826,7 +28181,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                 Some(plan),
                 pure_meta_filter.as_ref(),
                 cancel,
-                batch_cache_filters,
+                &filter_quota,
             )?
         } else {
             HashMap::new()
@@ -26928,7 +28283,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                     Some(plan),
                                     pure_meta_filter.as_ref(),
                                     cancel,
-                                    batch_cache_filters,
+                                    &filter_quota,
                                 )
                             } else {
                                 Ok(HashMap::new())
@@ -26971,6 +28326,23 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
             {
                 return Ok(true);
             }
+            tasks_done += cur_window.len();
+            let groups = global_acc.group_count_hint();
+            if leave_early && groups >= GROUP_PROBE_MIN_GROUPS {
+                let covered = stripes_behind.load(Ordering::Relaxed) as f64
+                    + batch_stripes as f64 * tasks_done as f64 / tasks.len() as f64;
+                let scale = (total_est_stripes as f64 / covered.max(1.0)).max(1.0);
+                let total_rows = global_acc.rows_matched as f64 * scale;
+                // Twice the cap: a borderline query is better off finishing here.
+                if predict_group_count(global_acc.rows_matched, groups, total_rows)
+                    > max_groups as f64 * 2.0
+                {
+                    #[cfg(test)]
+                    TEST_GROUP_BY_LEFT_EARLY.with(|c| c.set(c.get() + 1));
+                    global_acc.abort_and_release(&heap_budget, &escalated);
+                    return Ok(true);
+                }
+            }
             cur_filters = match next_filters_res {
                 Some(res) => res?,
                 None => HashMap::new(),
@@ -26980,6 +28352,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                 None => HashMap::new(),
             };
         }
+        stripes_behind.fetch_add(batch_stripes, Ordering::Relaxed);
         Ok(false)
     };
 
@@ -27289,11 +28662,11 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
             sort_rows_by_group_key(&mut rows, by.len());
             (cols, rows)
         }
-        GroupedAggMode::Timechart { aggs, by, .. } => {
+        GroupedAggMode::Timechart { aggs, .. } => {
             // Deterministic ordering matching DuckDB: `ORDER BY _time_bucket_ms ASC, by... ASC NULLS LAST`
             combined.sort_by(|(ka, _), (kb, _)| ka.cmp_asc_nulls_last(kb));
             let mut cols = vec!["_time_bucket_ms".to_string()];
-            cols.extend(by.iter().cloned());
+            cols.extend(by_fields.iter().cloned());
             cols.extend(aggs.iter().map(|a| a.alias.clone()));
             let mut values_list_bytes = 0usize;
             let mut rows: Vec<Vec<TypedCell>> = Vec::with_capacity(combined.len());
@@ -27537,7 +28910,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
         prevalence: prevalence_snap,
-        now_ms: prevalence_query_now_ms(),
+        now_ms: prevalence_snap.effective_now_ms(),
     };
     let trailing = &plan.stages[core_idx + 1..];
 
@@ -27716,15 +29089,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
 
     let pure_meta_filter = analyze_pure_meta_filter(&plan.scan_filter);
     let two_phase = StripeFilterTwoPhase::from_compiled(compiled);
-    let total_est_stripes: usize = match (&batches, &precollected_open) {
-        (_, Some((tasks, _))) => tasks.len(),
-        (SegmentBatchSource::Lazy { segments, .. }, None) => segments
-            .iter()
-            .map(|s| s.meta().stripe_count.max(1) as usize)
-            .sum(),
-        (SegmentBatchSource::Open(segs), None) => segs.iter().map(|s| s.footer().stripes.len()).sum(),
-    };
-    let cache_stripe_filters = total_est_stripes <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
+    let filter_quota = FilterCacheQuota::for_batches(&batches);
     let dedup_heap_budget = new_gear1_agg_heap_budget();
 
     struct StripeDedupPrep {
@@ -27752,8 +29117,6 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                          slot_winners: &mut Vec<(i64, [u8; 16], usize, u32, u32)>,
                          stats: &mut ScanStats|
      -> Result<bool> {
-        let batch_cache_filters =
-            cache_stripe_filters && tasks.len() <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
         let run_one = |task: &StripeTask,
                        wave_filters: &HashMap<(usize, u32), Arc<StripeFilters>>|
          -> Result<StripeDedupPrep> {
@@ -27783,7 +29146,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                 compiled,
                 task,
                 Some(wave_filters),
-                batch_cache_filters,
+                &filter_quota,
                 meta_proven_true,
             )? {
                 StripeFilterProbeOutcome::Pruned => {
@@ -28241,7 +29604,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                 Some(plan),
                 pure_meta_filter.as_ref(),
                 cancel,
-                batch_cache_filters,
+                &filter_quota,
             )?;
             let preps: Vec<Result<StripeDedupPrep>> =
                 if wave.len() <= 1 || wave_needs_json_fallback(segments, wave, compiled) {
@@ -29980,7 +31343,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
         prevalence: prevalence_snap,
-        now_ms: prevalence_query_now_ms(),
+        now_ms: prevalence_snap.effective_now_ms(),
     };
     let prefix_has_where = compiled_prefix.has_where();
 
@@ -30423,15 +31786,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
         configured_pass2_placed_max_bytes()
     });
 
-    let total_est_stripes: usize = match (&batches, &precollected_open) {
-        (_, Some((tasks, _))) => tasks.len(),
-        (SegmentBatchSource::Lazy { segments, .. }, None) => segments
-            .iter()
-            .map(|s| s.meta().stripe_count.max(1) as usize)
-            .sum(),
-        (SegmentBatchSource::Open(segs), None) => segs.iter().map(|s| s.footer().stripes.len()).sum(),
-    };
-    let cache_stripe_filters = total_est_stripes <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
+    let filter_quota = FilterCacheQuota::for_batches(&batches);
 
     struct StripeTopKOut {
         pruned_fuse: bool,
@@ -30471,8 +31826,6 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
         } else {
             needed_winners.saturating_mul(2)
         };
-        let batch_cache_filters =
-            cache_stripe_filters && tasks.len() <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
         let run_one = |task: &StripeTask,
                        wave_filters: &HashMap<(usize, u32), Arc<StripeFilters>>|
          -> Result<StripeTopKOut> {
@@ -30532,7 +31885,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                 compiled,
                 task,
                 Some(wave_filters),
-                batch_cache_filters,
+                &filter_quota,
                 meta_proven_true,
             )? {
                 StripeFilterProbeOutcome::Pruned => {
@@ -31322,7 +32675,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                 Some(plan),
                 pure_meta_filter.as_ref(),
                 cancel,
-                batch_cache_filters,
+                &filter_quota,
             )?;
 
             let outputs: Vec<Result<StripeTopKOut>> =
@@ -32145,7 +33498,7 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
         prevalence: prevalence_snap,
-        now_ms: prevalence_query_now_ms(),
+        now_ms: prevalence_snap.effective_now_ms(),
     };
     let trailing = &plan.stages[core_idx + 1..];
     let max_groups = configured_gear1_max_groups();
@@ -32678,11 +34031,11 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
     let mut p2_stripes_pruned_fuse = 0usize;
     let mut reached_early_cap = false;
 
+    let filter_quota = FilterCacheQuota::new();
     let mut scan_batch = |segments: &[Arc<SegmentReader>],
                           tasks: &[StripeTask],
                           reached_early_cap: &mut bool|
      -> Result<bool> {
-        let cache_filters = tasks.len() <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
         for wave in tasks.chunks(16) {
             check_cancel_ctx(cancel)?;
             if *reached_early_cap {
@@ -32694,7 +34047,7 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
                 Some(&pass2_plan),
                 pure_meta_filter.as_ref(),
                 cancel,
-                cache_filters,
+                &filter_quota,
             )?;
             for task in wave {
                 check_cancel_ctx(cancel)?;
@@ -32716,7 +34069,7 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
                     pass2_compiled,
                     task,
                     Some(&wave_filters),
-                    cache_filters,
+                    &filter_quota,
                     meta_proven_true,
                 )? {
                     StripeFilterProbeOutcome::Pruned => {
@@ -33382,12 +34735,14 @@ fn eval_prevalence_stage_conditions(
     per_kind: &[Option<PerKindPrevalence>; PrevalenceEntityKind::COUNT],
     conditions: &[PrevalenceStageCondition],
     now_ms: i64,
+    anchored_ref_ms: Option<i64>,
 ) -> bool {
     conditions.iter().all(|c| {
         let Some(hit) = per_kind[c.field.entity_kind().wire_tag() as usize] else {
             return false;
         };
-        let lhs: i64 = if c.field.is_first_seen() {
+        let is_first_seen = c.field.is_first_seen();
+        let lhs: i64 = if is_first_seen {
             // Novel artifact extracted on the row (`record_first_seen_ms == None`): treat effective
             // `first_seen_ms` as `now_ms` so brand-new unseen artifacts match `*_first_seen > now() - 24h`.
             hit.record_first_seen_ms.unwrap_or(now_ms)
@@ -33401,8 +34756,18 @@ fn eval_prevalence_stage_conditions(
         match c.op {
             PrevalenceStageOp::Lt => lhs < rhs,
             PrevalenceStageOp::Lte => lhs <= rhs,
-            PrevalenceStageOp::Gt => lhs > rhs,
-            PrevalenceStageOp::Gte => lhs >= rhs,
+            // NAN-6428 (Fable P1-1): When anchored to a historical backtest window's `ref_ms`,
+            // any artifact observed at or before `ref_ms` has `first_seen_ms <= ref_ms`; a record
+            // with `first_seen_ms > ref_ms` indicates snapshot history began after `ref_ms` (or a
+            // rolling-window eviction) and must NOT spuriously satisfy `*_first_seen > now() - dur`
+            // across every earlier window. Live queries (`anchored_ref_ms == None`) stay unchanged
+            // so slight positive host clock skew on live sightings still matches.
+            PrevalenceStageOp::Gt => {
+                lhs > rhs && (!is_first_seen || anchored_ref_ms.is_none_or(|ref_ms| lhs <= ref_ms))
+            }
+            PrevalenceStageOp::Gte => {
+                lhs >= rhs && (!is_first_seen || anchored_ref_ms.is_none_or(|ref_ms| lhs <= ref_ms))
+            }
             PrevalenceStageOp::Eq => lhs == rhs,
             PrevalenceStageOp::Ne => lhs != rhs,
         }
@@ -33639,8 +35004,17 @@ fn eval_prevalence_per_kind_and_filter<'a>(
         for col in [
             "file.hash",
             "file.hashes.value",
+            "file.hashes.sha256",
+            "file.hashes.sha1",
+            "file.hashes.md5",
             "process.file.hashes.value",
+            "process.file.hashes.sha256",
+            "process.file.hashes.sha1",
+            "process.file.hashes.md5",
             "actor.process.file.hashes.value",
+            "actor.process.file.hashes.sha256",
+            "actor.process.file.hashes.sha1",
+            "actor.process.file.hashes.md5",
         ] {
             let sv = get_scalar(col);
             if !sv.is_empty() {
@@ -33843,7 +35217,12 @@ fn eval_prevalence_per_kind_and_filter<'a>(
     let passes = if conditions.is_empty() {
         true
     } else {
-        eval_prevalence_stage_conditions(&per_kind, conditions, now_ms)
+        eval_prevalence_stage_conditions(
+            &per_kind,
+            conditions,
+            now_ms,
+            prevalence.reference_now_ms,
+        )
     };
     (best.unwrap_or(PrevalenceEval::UNKNOWN), passes)
 }
@@ -33927,6 +35306,11 @@ fn pre_prevalence_row_cap(result_limit: usize) -> usize {
         50_000usize
     };
     result_limit.min(cgroup_cap)
+}
+
+/// Bytes that a new column takes in one JSON row map, without its value.
+fn json_named_cell_bytes(name: &str) -> usize {
+    std::mem::size_of::<Value>().saturating_add(name.len())
 }
 
 fn json_value_heap_bytes(v: &Value) -> usize {
@@ -34128,13 +35512,14 @@ fn apply_post_duckdb_prevalence_tail(
         .collect();
     res.arrow_batches.clear();
     let post_budget = Gear1ByteBudget::new(configured_post_agg_budget_bytes());
+    let mut synthetic = SyntheticCells::per_query();
     let max_values_list_bytes = configured_values_list_finalize_max_bytes();
     let max_groups = configured_gear1_max_groups();
 
     for stage in tail_stages {
         match stage {
             PipeStage::Prevalence { field, conditions } => {
-                let prevalence_now_ms = prevalence_query_now_ms();
+                let prevalence_now_ms = prevalence_snap.effective_now_ms();
                 for &cname in PREVALENCE_OUTPUT_COLS {
                     if !cols.iter().any(|c| c == cname) {
                         cols.push(cname.to_string());
@@ -34242,7 +35627,8 @@ fn apply_post_duckdb_prevalence_tail(
                     }
                     fields.clone()
                 };
-                for c in target_cols {
+                let free = synthetic.take_free(target_cols.len());
+                for (n, c) in target_cols.into_iter().enumerate() {
                     let saw_non_num = rows.iter().any(|(r, _)| {
                         matches!(
                             r.get(&c),
@@ -34256,10 +35642,20 @@ fn apply_post_duckdb_prevalence_tail(
                     } else {
                         Value::String(value.clone())
                     };
+                    let value_bytes = json_value_heap_bytes(&fill_v);
                     for (row, _) in &mut rows {
-                        let is_empty = matches!(row.get(&c), None | Some(Value::Null))
-                            || matches!(row.get(&c), Some(Value::String(s)) if s.is_empty());
-                        if is_empty {
+                        // A row map also holds the name of each of its columns.
+                        let name_bytes = match row.get(&c) {
+                            None => Some(json_named_cell_bytes(&c)),
+                            Some(Value::Null) => Some(0),
+                            Some(Value::String(s)) if s.is_empty() => Some(0),
+                            Some(_) => None,
+                        };
+                        if let Some(name_bytes) = name_bytes {
+                            let bytes = SyntheticCells::text_bytes(n < free, name_bytes + value_bytes);
+                            if !post_budget.charge(bytes) {
+                                bail!("post-prevalence fillnull stage exceeded memory budget");
+                            }
                             row.insert(c.clone(), fill_v.clone());
                         }
                     }
@@ -34723,6 +36119,17 @@ fn apply_post_duckdb_prevalence_tail(
                 rows.truncate(*n);
             }
             PipeStage::Table(target_cols) => {
+                let missing: Vec<&String> =
+                    target_cols.iter().filter(|c| !cols.contains(c)).collect();
+                let free = synthetic.take_free(missing.len());
+                let row_bytes = missing
+                    .iter()
+                    .enumerate()
+                    .map(|(n, c)| SyntheticCells::text_bytes(n < free, json_named_cell_bytes(c)))
+                    .fold(0usize, usize::saturating_add);
+                if !post_budget.charge(rows.len().saturating_mul(row_bytes)) {
+                    bail!("post-prevalence table stage exceeded memory budget");
+                }
                 for (row, _) in &mut rows {
                     let mut proj = BTreeMap::new();
                     for c in target_cols {
@@ -34870,7 +36277,7 @@ fn empty_result_columns_and_rows(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::storage::packfile::PackfileBuilder;
     use crate::storage::reader::{MemoryByteReader, SimulatedS3Reader};
@@ -51024,6 +52431,366 @@ mod tests {
     }
 
     #[test]
+    fn nan_6428_eval_prevalence_stage_conditions_honors_reference_ms_all_ops() {
+        use crate::query::npl::{
+            PrevalenceStageCondition, PrevalenceStageField, PrevalenceStageOp,
+            PrevalenceStageThreshold,
+        };
+        use crate::types::PrevalenceEntityKind;
+
+        let t0 = 1_750_000_000_000i64;
+        let sixty_five_min = 65 * 60 * 1_000i64;
+        let ref_recent = t0 + 30 * 60 * 1_000; // t0 is 30m before ref_recent -> within 65m
+        let ref_exact = t0 + sixty_five_min; // t0 == ref_exact - 65m
+        let ref_later = t0 + 120 * 60 * 1_000; // t0 is 120m before ref_later -> outside 65m
+        let ref_before_first_seen = t0 - 2 * 86_400_000; // snapshot history began AFTER this window!
+
+        let mut per_kind: [Option<PerKindPrevalence>; PrevalenceEntityKind::COUNT] =
+            [None; PrevalenceEntityKind::COUNT];
+        per_kind[PrevalenceEntityKind::RegisteredDomain.wire_tag() as usize] =
+            Some(PerKindPrevalence {
+                eval: PrevalenceEval {
+                    host_count: 1,
+                    is_exact: true,
+                    first_seen_ms: t0,
+                    last_seen_ms: t0,
+                    event_count: 1,
+                    rarity: "rare",
+                    has_artifact: true,
+                    is_rare: true,
+                },
+                record_first_seen_ms: Some(t0),
+            });
+
+        let eval_anchored = |op: PrevalenceStageOp, ref_ms: i64| {
+            eval_prevalence_stage_conditions(
+                &per_kind,
+                &[PrevalenceStageCondition {
+                    field: PrevalenceStageField::RegisteredDomainFirstSeen,
+                    op,
+                    threshold: PrevalenceStageThreshold::DurationMs(sixty_five_min),
+                }],
+                ref_ms,
+                Some(ref_ms),
+            )
+        };
+        let eval_live = |op: PrevalenceStageOp, now_ms: i64| {
+            eval_prevalence_stage_conditions(
+                &per_kind,
+                &[PrevalenceStageCondition {
+                    field: PrevalenceStageField::RegisteredDomainFirstSeen,
+                    op,
+                    threshold: PrevalenceStageThreshold::DurationMs(sixty_five_min),
+                }],
+                now_ms,
+                None,
+            )
+        };
+
+        // Recent window: t0 in (ref_recent - 65m, ref_recent]
+        assert!(eval_anchored(PrevalenceStageOp::Gt, ref_recent));
+        assert!(eval_anchored(PrevalenceStageOp::Gte, ref_recent));
+        assert!(!eval_anchored(PrevalenceStageOp::Lt, ref_recent));
+        assert!(!eval_anchored(PrevalenceStageOp::Lte, ref_recent));
+        assert!(!eval_anchored(PrevalenceStageOp::Eq, ref_recent));
+        assert!(eval_anchored(PrevalenceStageOp::Ne, ref_recent));
+
+        // Exact lower boundary: t0 == ref_exact - 65m
+        assert!(!eval_anchored(PrevalenceStageOp::Gt, ref_exact));
+        assert!(eval_anchored(PrevalenceStageOp::Gte, ref_exact));
+        assert!(!eval_anchored(PrevalenceStageOp::Lt, ref_exact));
+        assert!(eval_anchored(PrevalenceStageOp::Lte, ref_exact));
+        assert!(eval_anchored(PrevalenceStageOp::Eq, ref_exact));
+        assert!(!eval_anchored(PrevalenceStageOp::Ne, ref_exact));
+
+        // Exact upper boundary: t0 == ref_ms (passes Gt & Gte when dur > 0)
+        assert!(eval_anchored(PrevalenceStageOp::Gt, t0));
+        assert!(eval_anchored(PrevalenceStageOp::Gte, t0));
+
+        // Later window: t0 < ref_later - 65m
+        assert!(!eval_anchored(PrevalenceStageOp::Gt, ref_later));
+        assert!(!eval_anchored(PrevalenceStageOp::Gte, ref_later));
+        assert!(eval_anchored(PrevalenceStageOp::Lt, ref_later));
+        assert!(eval_anchored(PrevalenceStageOp::Lte, ref_later));
+        assert!(!eval_anchored(PrevalenceStageOp::Eq, ref_later));
+        assert!(eval_anchored(PrevalenceStageOp::Ne, ref_later));
+
+        // Fable P1-1: Earlier window BEFORE snapshot's `first_seen_ms` (`t0 > ref_before_first_seen`):
+        // Anchored mode MUST reject Gt/Gte (preventing false matches across D-7..D-3 when history
+        // started at D-3), while live mode (`None`) keeps tolerating slight positive clock skew!
+        assert!(!eval_anchored(PrevalenceStageOp::Gt, ref_before_first_seen));
+        assert!(!eval_anchored(PrevalenceStageOp::Gte, ref_before_first_seen));
+        assert!(eval_live(PrevalenceStageOp::Gt, t0 - 5_000));
+        assert!(eval_live(PrevalenceStageOp::Gte, t0 - 5_000));
+    }
+
+    #[test]
+    fn nan_6428_gear1_and_gear2_prevalence_first_seen_anchors_to_prevalence_reference_ms() {
+        use crate::query::npl::{
+            optimize_plan, AggFunc, AggSpec, NplPlan, PipeStage, PrevalenceStageCondition,
+            PrevalenceStageField, PrevalenceStageOp, PrevalenceStageThreshold, SortKey,
+        };
+        use crate::storage::{MemoryByteReader, SegmentReader, SegmentWriter, WriterConfig};
+        use crate::types::{
+            mint_uuidv8, CmpOp, FilterExpr, OcsfRecord, OcsfVersion, PrevalenceEntityKind,
+            PrevalenceRecord, PrevalenceSnapshot,
+        };
+        use serde_json::json;
+
+        let wall_now_ms = prevalence_query_now_ms();
+        let t0 = wall_now_ms - 3 * 86_400_000i64; // 3 days ago
+        let sixty_five_min_ms = 65 * 60 * 1_000i64;
+        let historical_tick_match_ms = t0 + 30 * 60 * 1_000; // 30m after first sighting
+        let historical_tick_stale_ms = t0 + 120 * 60 * 1_000; // 2h after first sighting
+
+        let mut tenant_entries = HashMap::new();
+        tenant_entries.insert(
+            (
+                "default".into(),
+                PrevalenceEntityKind::RegisteredDomain,
+                "newly-seen-3d-ago.example".into(),
+            ),
+            PrevalenceRecord {
+                host_count: 1,
+                is_exact: true,
+                first_seen_ms: t0,
+                last_seen_ms: t0 + 60_000,
+                event_count: 2,
+            },
+        );
+        tenant_entries.insert(
+            (
+                "default".into(),
+                PrevalenceEntityKind::RegisteredDomain,
+                "ancient-baseline.example".into(),
+            ),
+            PrevalenceRecord {
+                host_count: 50,
+                is_exact: true,
+                first_seen_ms: t0 - 10 * 86_400_000i64,
+                last_seen_ms: wall_now_ms,
+                event_count: 5_000,
+            },
+        );
+
+        let snap = Arc::new(PrevalenceSnapshot {
+            snapshot_sha256: "nan-6428-ref-ms".into(),
+            revision: "v1".into(),
+            built_at_ms: wall_now_ms,
+            window_days: 30,
+            tenant_entries,
+            ..Default::default()
+        });
+        let engine = QueryEngine::new(DuckDbConfig::default()).with_prevalence_snapshot(snap);
+        let rbac = RbacScope::unrestricted();
+
+        let recs = vec![
+            OcsfRecord {
+                id: mint_uuidv8(t0 + 5_000, 4003, 1, 1),
+                event_time_ms: t0 + 5_000,
+                ingest_time_ms: t0 + 5_050,
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "dns".into(),
+                wire_bytes: 140,
+                payload: json!({
+                    "class_uid": 4003,
+                    "device": { "hostname": "wkstn-hist-01" },
+                    "query": { "hostname": "c2.newly-seen-3d-ago.example" }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+            OcsfRecord {
+                id: mint_uuidv8(t0 + 10_000, 4003, 1, 2),
+                event_time_ms: t0 + 10_000,
+                ingest_time_ms: t0 + 10_050,
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "dns".into(),
+                wire_bytes: 140,
+                payload: json!({
+                    "class_uid": 4003,
+                    "device": { "hostname": "wkstn-hist-02" },
+                    "query": { "hostname": "www.ancient-baseline.example" }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+        ];
+        let (bytes, _) = SegmentWriter::write_to_vec(
+            recs,
+            WriterConfig {
+                segment_id: "seg_nan_6428".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seg = Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap(),
+        );
+
+        let prev_stage = PipeStage::Prevalence {
+            field: None,
+            conditions: vec![PrevalenceStageCondition {
+                field: PrevalenceStageField::RegisteredDomainFirstSeen,
+                op: PrevalenceStageOp::Gt,
+                threshold: PrevalenceStageThreshold::DurationMs(sixty_five_min_ms),
+            }],
+        };
+
+        // 1. Raw scan Gear-1 path: `class_uid=4003 | prevalence registered_domain_first_seen > now()-65m`
+        let dns_filter = FilterExpr::Compare {
+            field: "class_uid".into(),
+            op: CmpOp::Eq,
+            value: "4003".into(),
+        };
+        let base_raw = optimize_plan(NplPlan {
+            search: dns_filter.clone(),
+            stages: vec![prev_stage.clone()],
+        });
+        assert_eq!(base_raw.gear, ExecutionGear::Gear1PureRust);
+        assert_eq!(base_raw.prevalence_reference_ms, None);
+
+        // (a) Default `prevalence_reference_ms = None` preserves wall-clock now: 3d-old domain does NOT match.
+        let (res_none, _) = engine
+            .execute_plan(&base_raw, std::slice::from_ref(&seg), &rbac)
+            .unwrap();
+        assert!(
+            res_none.rows.is_empty(),
+            "default None must preserve wall-clock now() behavior (3d-old domain is not > now-65m)"
+        );
+
+        // (b) Explicit wall-clock `Some(wall_now_ms)`: still 0 matches.
+        let (res_wall, _) = engine
+            .execute_plan(
+                &base_raw.clone().with_prevalence_reference_ms(Some(wall_now_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert!(res_wall.rows.is_empty());
+
+        // (c) Historical window `ref_ms = t0 + 30m`: matches ONLY `newly-seen-3d-ago.example`!
+        let (res_hist, _) = engine
+            .execute_plan(
+                &base_raw
+                    .clone()
+                    .with_prevalence_reference_ms(Some(historical_tick_match_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_hist.rows.len(), 1);
+        assert_eq!(res_hist.rows[0]["device.hostname"], json!("wkstn-hist-01"));
+
+        // (d) Later historical window `ref_ms = t0 + 120m` (> 65m past t0): 0 matches!
+        let (res_stale, _) = engine
+            .execute_plan(
+                &base_raw
+                    .clone()
+                    .with_prevalence_reference_ms(Some(historical_tick_stale_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert!(res_stale.rows.is_empty());
+
+        // (e) Fable P1-1: Earlier historical window `ref_ms = t0 - 2d` BEFORE snapshot's `first_seen_ms`:
+        //     `t0 > ref_ms` MUST NOT match `registered_domain_first_seen > now() - 65m`!
+        let (res_pre_history, _) = engine
+            .execute_plan(
+                &base_raw
+                    .clone()
+                    .with_prevalence_reference_ms(Some(t0 - 2 * 86_400_000)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert!(
+            res_pre_history.rows.is_empty(),
+            "anchored ref_ms before record first_seen_ms must not falsely match Gt"
+        );
+
+        // 2. Bounded Sort+Head Gear-1 path (matches NanoOcsfBackend raw search execution shape!)
+        let sort_head_plan = optimize_plan(NplPlan {
+            search: dns_filter.clone(),
+            stages: vec![
+                prev_stage.clone(),
+                PipeStage::Sort(vec![SortKey {
+                    field: "event_time_ms".into(),
+                    descending: true,
+                }]),
+                PipeStage::Head(100),
+            ],
+        });
+        let (res_sh_hist, _) = engine
+            .execute_plan(
+                &sort_head_plan
+                    .clone()
+                    .with_prevalence_reference_ms(Some(historical_tick_match_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_sh_hist.rows.len(), 1);
+        assert_eq!(res_sh_hist.rows[0]["device.hostname"], json!("wkstn-hist-01"));
+        let (res_sh_none, _) = engine
+            .execute_plan(&sort_head_plan, std::slice::from_ref(&seg), &rbac)
+            .unwrap();
+        assert!(res_sh_none.rows.is_empty());
+
+        // 3. Pre-agg Gear-1 grouped stats path (`| prevalence ... | stats count by device.hostname`)
+        let stats_plan = optimize_plan(NplPlan {
+            search: dns_filter,
+            stages: vec![
+                prev_stage.clone(),
+                PipeStage::Stats {
+                    aggs: vec![AggSpec {
+                        func: AggFunc::Count,
+                        alias: "count".into(),
+                    }],
+                    by: vec!["device.hostname".into()],
+                },
+            ],
+        });
+        let (res_stats_hist, _) = engine
+            .execute_plan(
+                &stats_plan
+                    .clone()
+                    .with_prevalence_reference_ms(Some(historical_tick_match_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_stats_hist.rows.len(), 1);
+        assert_eq!(res_stats_hist.rows[0]["device.hostname"], json!("wkstn-hist-01"));
+        assert_eq!(res_stats_hist.rows[0]["count"], json!(1));
+        let (res_stats_none, _) = engine
+            .execute_plan(&stats_plan, std::slice::from_ref(&seg), &rbac)
+            .unwrap();
+        assert!(res_stats_none.rows.is_empty());
+
+        // 4. Forced Gear-2 DuckDB + post-DuckDB prevalence tail path
+        let (res_g2_hist, _) = engine
+            .execute_plan_forced_gear2(
+                &base_raw
+                    .clone()
+                    .with_prevalence_reference_ms(Some(historical_tick_match_ms)),
+                std::slice::from_ref(&seg),
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_g2_hist.rows.len(), 1);
+        assert_eq!(res_g2_hist.rows[0]["device.hostname"], json!("wkstn-hist-01"));
+        let (res_g2_none, _) = engine
+            .execute_plan_forced_gear2(&base_raw, std::slice::from_ref(&seg), &rbac)
+            .unwrap();
+        assert!(res_g2_none.rows.is_empty());
+    }
+
+    #[test]
     fn fable_r2_prevalence_pre_agg_prefix_stats_over_60k_rows() {
         use crate::ingest::enrich::PrevalenceBuilder;
         use crate::query::npl::{
@@ -51320,12 +53087,12 @@ mod tests {
         assert_eq!(gear1_agg_heap_budget_bytes_for_budget(&b_32g), 512 * MIB);
         assert_eq!(gear1_agg_heap_budget_bytes_for_budget(&b_64g), 512 * MIB);
         assert_eq!(gear1_agg_heap_budget_bytes_for_budget(&b_256g), 512 * MIB);
-        assert_eq!(b_tiny.gear1_agg_global_heap_budget_bytes(), 256 * MIB);
-        assert_eq!(b_4g.gear1_agg_global_heap_budget_bytes(), GIB);
-        assert_eq!(b_16g.gear1_agg_global_heap_budget_bytes(), 4 * GIB);
-        assert_eq!(b_64g.gear1_agg_global_heap_budget_bytes(), 8 * GIB);
+        assert_eq!(b_tiny.gear1_agg_global_heap_budget_bytes(), 64 * MIB);
+        assert_eq!(b_4g.gear1_agg_global_heap_budget_bytes(), 512 * MIB);
+        assert_eq!(b_16g.gear1_agg_global_heap_budget_bytes(), 2 * GIB);
+        assert_eq!(b_64g.gear1_agg_global_heap_budget_bytes(), 4 * GIB);
 
-        // On 16 GiB RAM (256 MiB per-query / 4 GiB global Gear-1 heap budget), 65,536 fixed-width
+        // On 16 GiB RAM (256 MiB per-query / 2 GiB global Gear-1 heap budget), 65,536 fixed-width
         // IPv4 groups across 16 Rayon thread-local accumulators (16 * 65_536 * 48 B = 48 MiB) plus
         // active stripes fits comfortably without triggering Gear-2 fallback!
         let pool_16g = Arc::new(crate::query::gear1_dc::Gear1GlobalHeapPool::new(
@@ -52380,16 +54147,35 @@ mod tests {
             ]
         );
 
-        // 3. Disqualified shapes (`by ...`, trailing stages) do NOT claim pure header-only.
-        let by_plan =
+        // 3. NAN-6193: header-only `by class_uid` and header-compatible trailing `head 2` ARE
+        //    eligible for pure Tier-A, while non-header `by` fields / non-header aggs / unsupported
+        //    trailing stages STILL do NOT claim pure header-only.
+        let by_header_plan =
             parse_and_optimize("class_uid=4001 | timechart span=1h count by class_uid").unwrap();
-        assert!(!is_header_only_stats_eligible_live_segments(
-            &by_plan, &pure_lazy, &rbac
+        assert!(is_header_only_stats_eligible_live_segments(
+            &by_header_plan,
+            &pure_lazy,
+            &rbac
         ));
-        let post_stage_plan =
+        let post_head_plan =
             parse_and_optimize("class_uid=4001 | timechart span=1h count | head 2").unwrap();
+        assert!(is_header_only_stats_eligible_live_segments(
+            &post_head_plan,
+            &pure_lazy,
+            &rbac
+        ));
+        let by_non_header_plan =
+            parse_and_optimize("class_uid=4001 | timechart span=1h count by src_endpoint.ip")
+                .unwrap();
         assert!(!is_header_only_stats_eligible_live_segments(
-            &post_stage_plan,
+            &by_non_header_plan,
+            &pure_lazy,
+            &rbac
+        ));
+        let non_header_agg_plan =
+            parse_and_optimize("class_uid=4001 | timechart span=1h avg(status_id)").unwrap();
+        assert!(!is_header_only_stats_eligible_live_segments(
+            &non_header_agg_plan,
             &pure_lazy,
             &rbac
         ));
@@ -53393,5 +55179,1230 @@ mod tests {
             json!(1),
             "op_has_json_escaped_control_chars must guard < 0x20 control bytes"
         );
+    }
+
+    /// NAN-6179: the CLP keyword scan finds the same rows as reading every line, for needles in
+    /// fixed text, in a variable and across both, and for row lists in any order (a detection
+    /// sweep limited to some sources builds its list source by source).
+    #[test]
+    fn clp_keyword_scan_matches_brute_force_for_rows_in_any_order() {
+        let seg = crate::storage::clp_read::tests::clp_segment();
+        let s_dir = &seg.footer().stripes[0];
+        let text = seg.read_stripe_columns(0, &["raw_data", "message"]).unwrap();
+        let every: Vec<u32> = (0..s_dir.row_count).collect();
+        let reversed: Vec<u32> = every.iter().rev().copied().collect();
+        let interleaved: Vec<u32> = (0..s_dir.row_count)
+            .filter(|r| r % 3 == 1)
+            .chain((0..s_dir.row_count).filter(|r| r % 3 == 0))
+            .collect();
+        for needle in ["login failure", "user-007", "for user-0", "10.1.3.", "port 2", "n\u{153}ud 5 ", "absent"] {
+            let ac = needle
+                .is_ascii()
+                .then(|| AhoCorasick::builder().ascii_case_insensitive(true).build([needle]).unwrap());
+            for rows in [None, Some(&every), Some(&reversed), Some(&interleaved)] {
+                let hits = eval_keyword_stripe_streaming_with_loaded(
+                    &seg, s_dir, needle, ac.as_ref(), None, rows.map(Vec::as_slice), None, None, None,
+                )
+                .unwrap();
+                let expected: Vec<u32> = rows
+                    .unwrap_or(&every)
+                    .iter()
+                    .copied()
+                    .filter(|&r| {
+                        ["raw_data", "message"].iter().any(|c| {
+                            text.get_value_as_string(c, r as usize).to_lowercase().contains(needle)
+                        })
+                    })
+                    .collect();
+                assert_eq!(hits, expected, "{needle}");
+                assert_eq!(expected.is_empty(), needle == "absent", "{needle}");
+            }
+        }
+    }
+
+    /// NAN-6179: a bound column answers every lookup exactly like the general path, for every field
+    /// shape (own column, renamed between OCSF versions, vendor-hinted, JSON-encoded parent, array
+    /// leaf, `unmapped_tail`, never stored), value type, and empty, null or missing cell.
+    #[test]
+    fn bound_field_lookups_match_the_general_lookup() {
+        let records: Vec<OcsfRecord> = (0..120u64)
+            .map(|i| {
+                let ts = 1_760_000_000_000 + i as i64;
+                let mut payload = json!({
+                    "class_uid": 4002,
+                    "activity_name": if i % 7 == 0 { json!("") } else { json!(format!("act-{}", i % 5)) },
+                    "status_id": i % 3,
+                    "is_mfa": i % 2 == 0,
+                    "risk_score": i as f64 * 0.25 - 3.0,
+                    "traffic": { "bytes_out": i * 1_000_000_007, "bytes_in": -(i as i64) },
+                    "user": { "name": format!("user-{}", i % 9) },
+                    "actor": { "user": { "name": if i % 4 == 0 { Value::Null } else { json!("jdoe") } } },
+                    "process": { "cmd_line": format!("curl -H 'X: {}' https://h{i}.example/{}", i * 31, i * 17) },
+                    "auth_factor": { "name": format!("factor-{}", i % 2) },
+                    "http_request": { "url": { "hostname": format!("h{}.example", i % 6) } },
+                    "url": { "hostname": format!("old{}.example", i % 6) },
+                    "file": { "hashes": [
+                        { "algorithm_id": 3, "value": format!("{i:064x}") },
+                        { "algorithm_id": 1, "value": "" },
+                    ] },
+                    "tags": [format!("t{}", i % 3), "x"],
+                    "unmapped": {
+                        "count": format!("{}", i * 3),
+                        "auth_info": format!(r#"[{{"granted":{},"permission":"p{i}"}}]"#, i % 2 == 0),
+                        "score": i,
+                    },
+                    "message": format!("line {i}"),
+                    "raw_data": format!("line {i}"),
+                });
+                if i % 5 == 0 {
+                    for gone in ["status_id", "traffic", "http_request", "risk_score", "is_mfa", "tags"] {
+                        payload.as_object_mut().unwrap().remove(gone);
+                    }
+                }
+                OcsfRecord {
+                    id: mint_uuidv8(ts, 4002, 1, i),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts,
+                    class_uid: 4002,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "aws_cloudtrail".into(),
+                    wire_bytes: 200,
+                    payload,
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+        let (bytes, _) = SegmentWriter::write_to_vec(records, WriterConfig::default()).unwrap();
+        let seg = SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap();
+        let s_dir = &seg.footer().stripes[0];
+        let names: Vec<&str> = s_dir.columns.keys().map(String::as_str).collect();
+        let stored = seg.read_stripe_columns(0, &names).unwrap();
+        // Queries load `unmapped_tail` only when a field may be in it, so test without it as well.
+        let mut full = stored.clone();
+        full.columns.remove(UNMAPPED_TAIL_COLUMN);
+        let rows = full.row_count as usize;
+        let arrays: HashMap<String, ArrayStructStripe> = s_dir
+            .arrays
+            .keys()
+            .map(|a| (a.clone(), seg.read_array_struct_stripe(0, a).unwrap()))
+            .collect();
+        assert!(!arrays.is_empty(), "fixture must have arrays");
+
+        // The same stripe with some columns held as contiguous text, and with an `unmapped_tail`.
+        let mut texts = HashMap::new();
+        let mut split = full.clone();
+        for col in ["process.cmd_line", "user.name", "unmapped.auth_info"] {
+            let data = split.columns.remove(col).unwrap();
+            let mut bv = ByteViewColumn::new();
+            for r in 0..rows {
+                let v = if data.is_present(r) { data.value_as_string(r) } else { String::new() };
+                bv.data.extend_from_slice(v.as_bytes());
+                bv.offsets.push(bv.data.len() as u32);
+            }
+            texts.insert(col.to_string(), (data.presence.clone(), bv));
+        }
+        let mut tailed = full.clone();
+        tailed.columns.insert(
+            UNMAPPED_TAIL_COLUMN.to_string(),
+            ColumnData {
+                values: ColumnValues::String(
+                    (0..rows)
+                        .map(|r| {
+                            format!(r#"{{"late":"v{r}","{UNMAPPED_TAIL_SPILLED_ROOT_KEY}":{{"status_id":9,"spilled.x":"s{r}"}}}}"#)
+                        })
+                        .collect(),
+                ),
+                presence: PresenceBitmap::new_all_true(rows),
+                json_types: None,
+            },
+        );
+
+        let mut fields: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        fields.extend(
+            [
+                "event_time_ms", "time", "class_uid", "source_type", "id", "ocsf_version",
+                "src_ip", "user", "action", "src_host", "status", "command_line", "url.hostname",
+                "auth_factor.name", "auth_factors.factor_type", "user.email_addr", "api.operation",
+                "file.hashes.value", "file.hashes[].value", "tags", "unmapped.auth_info.granted",
+                "unmapped.late", "spilled.x", "unmapped", "never.stored", "traffic", "url", "mfa",
+                "eventName", "unmapped.eventName", "cloud.account.uid",
+            ]
+            .map(String::from),
+        );
+        fields.sort();
+        fields.dedup();
+        let (mut bound, mut settled) = (0, 0);
+        for (batch, byte_views) in
+            [(&stored, None), (&full, None), (&split, Some(&texts)), (&tailed, None)]
+        {
+            for version in [OcsfVersion::V1_8, OcsfVersion::V1_10] {
+                for class_uid in [3002, 4002] {
+                    for source in [None, Some("aws_cloudtrail"), Some("okta")] {
+                        let build = || {
+                            let v = SegmentStripeView::new(
+                                batch, &arrays, version, class_uid, source, fields.clone(),
+                            );
+                            match byte_views {
+                                Some(bv) => v.with_byte_views(bv),
+                                None => v,
+                            }
+                        };
+                        let fast = build();
+                        let mut general = build();
+                        general.bindings.clear();
+                        bound += fast.bindings.len();
+                        settled += fast.bindings.values().filter(|b| b.only_source).count();
+                        for f in &fields {
+                            for r in 0..rows {
+                                let at = format!("{f} row {r} {version:?} class {class_uid} {source:?}");
+                                assert_eq!(fast.resolve_scalar(f, r), general.resolve_scalar(f, r), "{at}");
+                                assert_eq!(fast.resolve_scalar_cow(f, r), general.resolve_scalar_cow(f, r), "{at}");
+                                assert_eq!(fast.resolve_opt_i64(f, r), general.resolve_opt_i64(f, r), "{at}");
+                                assert_eq!(fast.resolve_opt_u64(f, r), general.resolve_opt_u64(f, r), "{at}");
+                                assert_eq!(
+                                    fast.resolve_opt_f64(f, r).map(f64::to_bits),
+                                    general.resolve_opt_f64(f, r).map(f64::to_bits),
+                                    "{at}"
+                                );
+                                assert_eq!(fast.resolve_opt_bool(f, r), general.resolve_opt_bool(f, r), "{at}");
+                                assert_eq!(
+                                    fast.eval_number(f, r).to_bits(),
+                                    parse_eval_num(&general.resolve_scalar(f, r)).to_bits(),
+                                    "{at}"
+                                );
+                                assert_eq!(
+                                    fast.resolve_projected_value(f, r),
+                                    general.resolve_projected_value(f, r),
+                                    "{at}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(settled > 0 && settled < bound, "cover both kinds of binding: {settled} of {bound}");
+    }
+
+    /// SplitMix64: the `i`th of a fixed series of random numbers.
+    fn random_u64(i: u64) -> u64 {
+        let mut z = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[test]
+    fn predict_group_count_follows_the_key_distribution() {
+        let draw = |keys: u64, rows: u64| {
+            (0..rows)
+                .map(|i| random_u64(i) % keys)
+                .collect::<HashSet<u64>>()
+                .len()
+        };
+        for keys in [1_000u64, 60_000, 400_000, 5_000_000] {
+            let guess = predict_group_count(262_144, draw(keys, 262_144), 4_000_000.0);
+            let real = draw(keys, 4_000_000) as f64;
+            assert!((0.8..1.25).contains(&(guess / real)), "{keys} keys: {guess} vs {real}");
+        }
+        // All rows distinct, no rows left, no rows yet.
+        assert_eq!(predict_group_count(1_000, 1_000, 50_000.0), 50_000.0);
+        assert_eq!(predict_group_count(1_000, 400, 1_000.0), 400.0);
+        assert_eq!(predict_group_count(0, 0, 1_000.0), 0.0);
+        // Skewed keys: the guess stays under the real count, so Gear-1 keeps the query.
+        let skewed = |rows: u64| (0..rows).map(|i| if i % 10 < 9 { i % 50 } else { i }).collect::<HashSet<_>>().len();
+        assert!(predict_group_count(100_000, skewed(100_000), 2_000_000.0) < skewed(2_000_000) as f64);
+    }
+
+    #[test]
+    fn early_duckdb_escalation_switch_is_on_unless_turned_off() {
+        for on in [None, Some(""), Some("1"), Some("true"), Some("on")] {
+            assert!(early_duckdb_escalation_enabled(on), "{on:?}");
+        }
+        for off in ["0", "false", " OFF ", "No"] {
+            assert!(!early_duckdb_escalation_enabled(Some(off)), "{off}");
+        }
+    }
+
+    /// NAN-6179: a group-by that will pass the group cap moves to DuckDB after its first window,
+    /// with the same rows as a full DuckDB run. Queries that fit, or that need Gear-1, stay.
+    #[test]
+    fn group_by_leaves_gear1_early_only_when_it_will_pass_the_cap() {
+        let records: Vec<OcsfRecord> = (0..153_600u64)
+            .map(|i| {
+                let ts = 1_760_000_000_000 + i as i64;
+                OcsfRecord {
+                    id: mint_uuidv8(ts, 4001, 1, i),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "zeek".into(),
+                    wire_bytes: 100,
+                    payload: json!({
+                        "class_uid": 4001,
+                        "connection_info": { "uid": format!("c{:06}", i * 7_919 % 153_600) },
+                        "device": { "hostname": format!("host-{}", random_u64(i) % 30_000) },
+                    }),
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+        let config = WriterConfig { stripe_rows: 512, ..WriterConfig::default() };
+        let (bytes, _) = SegmentWriter::write_to_vec(records, config).unwrap();
+        let seg = Arc::new(SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap());
+        assert!(seg.footer().stripes.len() > GROUP_PROBE_STRIPES * 2);
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::unrestricted();
+        with_gear1_max_groups_for_test(GEAR1_MAX_GROUPS, || {
+            for (query, leaves) in [
+                ("* | stats count by connection_info.uid | sort connection_info.uid | head 500", true),
+                ("* | stats count, max(event_time_ms) as last by connection_info.uid | where count > 0 | sort connection_info.uid | head 500", true),
+                ("* | stats count by device.hostname | sort device.hostname | head 500", false),
+                ("* | stats list(device.hostname) as h by connection_info.uid | sort connection_info.uid | head 500", false),
+            ] {
+                let plan = parse_and_optimize(query).unwrap();
+                let before = TEST_GROUP_BY_LEFT_EARLY.with(|c| c.get());
+                let (res, _) = engine.execute_plan(&plan, &[Arc::clone(&seg)], &rbac).unwrap();
+                let left = TEST_GROUP_BY_LEFT_EARLY.with(|c| c.get()) - before;
+                assert_eq!(left, usize::from(leaves), "{query}");
+                let mut duck = plan.clone();
+                duck.gear = ExecutionGear::Gear2DuckDb;
+                let (want, _) = engine.execute_plan(&duck, &[Arc::clone(&seg)], &rbac).unwrap();
+                assert_eq!(res.rows.len(), 500, "{query}");
+                assert_eq!(res.rows, want.rows, "{query}");
+
+                // With the switch off, it runs until it passes the cap and gives the same rows.
+                TEST_EARLY_ESCALATION_OFF.with(|c| c.set(true));
+                let before = TEST_GROUP_BY_LEFT_EARLY.with(|c| c.get());
+                let off = engine.execute_plan(&plan, &[Arc::clone(&seg)], &rbac);
+                TEST_EARLY_ESCALATION_OFF.with(|c| c.set(false));
+                assert_eq!(TEST_GROUP_BY_LEFT_EARLY.with(|c| c.get()), before, "{query}");
+                assert_eq!(off.unwrap().0.rows, want.rows, "{query}");
+            }
+        });
+    }
+
+    /// NAN-6179: a query caches the stripe filters it reads until its share is used up, however
+    /// many stripes it scans, and a filter that is already cached costs nothing.
+    #[test]
+    fn stripe_filter_cache_share_is_counted_in_bytes() {
+        let records: Vec<OcsfRecord> = (0..4_800u64)
+            .map(|i| {
+                let ts = 1_760_000_000_000 + i as i64;
+                OcsfRecord {
+                    id: mint_uuidv8(ts, 4001, 1, i),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "zeek".into(),
+                    wire_bytes: 100,
+                    payload: json!({
+                        "class_uid": 4001,
+                        "message": format!("flow {i} closed"),
+                    }),
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+        let config = WriterConfig { stripe_rows: 16, ..WriterConfig::default() };
+        let (bytes, _) = SegmentWriter::write_to_vec(records, config).unwrap();
+        let open = || {
+            Arc::new(
+                SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes.clone()))).unwrap(),
+            )
+        };
+        let seg = open();
+        let stripes = seg.footer().stripes.len() as u32;
+        assert!(stripes > 256, "the old fixed limit, got {stripes}");
+        let cached = |seg: &SegmentReader| {
+            (0..stripes).filter(|&i| seg.is_stripe_filters_cached(i)).count()
+        };
+
+        // The share is spent in the same bytes as the cache's own limit.
+        let size = |i| seg.read_stripe_filters_uncached(i).unwrap().estimated_heap_bytes();
+        let two = FilterCacheQuota(Arc::new(AtomicUsize::new(size(0) + size(1))));
+        for i in [0, 0, 1, 0, 1, 2, 3] {
+            two.read(&seg, i).unwrap();
+        }
+        assert_eq!(two.0.load(Ordering::Relaxed), 0);
+        assert!(seg.is_stripe_filters_cached(0) && seg.is_stripe_filters_cached(1));
+        assert_eq!(cached(&seg), 2);
+        FilterCacheQuota::for_scan(false).read(&seg, 4).unwrap();
+        assert_eq!(cached(&seg), 2, "readers that close behind the scan cache nothing");
+
+        let seg = open();
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let plan = parse_and_optimize("zzabsentzz | stats count").unwrap();
+        for _ in 0..2 {
+            let (res, _) = engine
+                .execute_plan(&plan, &[Arc::clone(&seg)], &RbacScope::unrestricted())
+                .unwrap();
+            assert_eq!(res.rows[0]["count"], json!(0));
+        }
+        assert_eq!(cached(&seg), stripes as usize, "a wide scan keeps its filters");
+    }
+
+    /// The same events in two segments: one lets the writer pick any codec, so `clp_column`
+    /// becomes CLP, and the other never uses CLP and so takes the general read path.
+    fn clp_and_plain_segments(
+        records: Vec<OcsfRecord>,
+        clp_column: &str,
+    ) -> (Arc<SegmentReader>, Arc<SegmentReader>) {
+        use crate::storage::writer::ColumnCodec;
+        let write = |config: WriterConfig| {
+            let config = WriterConfig { stripe_rows: 2_048, ..config };
+            let (bytes, _) = SegmentWriter::write_to_vec(records.clone(), config).unwrap();
+            Arc::new(SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap())
+        };
+        let clp = write(WriterConfig::default());
+        let plain = write(WriterConfig::default().with_fast_l1(true));
+        for (seg, want) in [(&clp, true), (&plain, false)] {
+            for s_dir in &seg.footer().stripes {
+                let m = &s_dir.columns[clp_column];
+                let is_clp = if m.mini_chunks.is_empty() {
+                    m.codec == ColumnCodec::ClpZstd
+                } else {
+                    m.mini_chunks.iter().all(|mc| mc.codec == ColumnCodec::ClpZstd)
+                };
+                assert_eq!(is_clp, want, "{clp_column}: codec {:?}", m.codec);
+            }
+        }
+        (clp, plain)
+    }
+
+    fn network_event(i: u64, source: (u16, String), payload: Value) -> OcsfRecord {
+        let ts = 1_760_000_000_000 + i as i64;
+        OcsfRecord {
+            id: mint_uuidv8(ts, 4001, 1, i),
+            event_time_ms: ts,
+            ingest_time_ms: ts,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: source.0,
+            source_type: source.1,
+            wire_bytes: 200,
+            payload,
+            matched_rule_ids: Vec::new(),
+        }
+    }
+
+    /// NAN-6179: when the writer stores `unmapped_tail` as CLP, filters on fields inside it and
+    /// bare keywords still work on its JSON values: not on key names, punctuation or escapes.
+    #[test]
+    fn clp_coded_unmapped_tail_is_searched_as_json() {
+        let records: Vec<OcsfRecord> = (0..4_096u64)
+            .map(|i| {
+                // Dotted keys are never given their own column, so they always land in the tail.
+                let mut unmapped = json!({
+                    "vendor.request": format!("req-{i:06} took {} ms from 10.0.{}.{}", i % 977, i % 250, i % 199),
+                    "vendor.session": format!("sess-{:08}", i * 7_919),
+                    "vendor.image": format!("C:\\Windows\\System32\\tool{}.exe", i % 37),
+                    "vendor.note": format!("said \"halt {}\" \u{1}bell\ttab", i % 41),
+                    "vendor.count": i % 53,
+                });
+                if i % 3 == 0 {
+                    unmapped.as_object_mut().unwrap().remove("vendor.image");
+                }
+                let payload = json!({
+                    "class_uid": 4001,
+                    "activity_name": if i % 2 == 0 { "Open" } else { "Close" },
+                    // Reserved column names are kept in the tail under `__spilled_root__`.
+                    "_class_uid": format!("root-{}", i % 29),
+                    "unmapped": unmapped,
+                });
+                network_event(i, (1, "zeek".into()), payload)
+            })
+            .collect();
+        let (clp, plain) = clp_and_plain_segments(records, UNMAPPED_TAIL_COLUMN);
+
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::unrestricted();
+        let ids = |seg: &Arc<SegmentReader>, filter: &str| {
+            let plan = parse_and_optimize(&format!("{filter} | table id | head 5000")).unwrap();
+            let (res, _) = engine.execute_plan(&plan, &[Arc::clone(seg)], &rbac).unwrap();
+            let mut ids: Vec<String> = res.rows.iter().map(|r| r["id"].to_string()).collect();
+            ids.sort();
+            ids
+        };
+        let count = |keep: &dyn Fn(u64) -> bool| (0..4_096u64).filter(|&i| keep(i)).count();
+        let mut wrong = Vec::new();
+        for (filter, want) in [
+            // Filters on fields in the tail.
+            (r#"unmapped.vendor.session="sess-00079190""#, 1),
+            (r#"unmapped.vendor.session!="sess-00079190""#, 4_095),
+            (r#"NOT unmapped.vendor.session="sess-00079190""#, 4_095),
+            (r#"unmapped.vendor.image="*tool5.exe""#, count(&|i| i % 3 != 0 && i % 37 == 5)),
+            (r#"unmapped.vendor.count=7"#, count(&|i| i % 53 == 7)),
+            (r#"unmapped.vendor.count>50"#, count(&|i| i % 53 > 50)),
+            (r#"activity_name="Open" unmapped.vendor.count=7"#, count(&|i| i % 2 == 0 && i % 53 == 7)),
+            (r#"unmapped.vendor.session="sess-00079190" OR unmapped.vendor.count=7"#, count(&|i| i == 10 || i % 53 == 7)),
+            // Bare keywords match values.
+            ("sess-00079190", 1),
+            (r#""C:\\Windows\\System32""#, count(&|i| i % 3 != 0)),
+            (r#""C:\Windows\System32\tool5.exe""#, count(&|i| i % 3 != 0 && i % 37 == 5)),
+            (r#""System32\\tool5.exe""#, count(&|i| i % 3 != 0 && i % 37 == 5)),
+            (r#""said \"halt 7\"""#, count(&|i| i % 41 == 7)),
+            // Key names, punctuation and escape sequences of the stored JSON are not values.
+            (r#""vendor.session""#, 0),
+            ("vendor", 0),
+            (r#""u0001bell""#, 0),
+            (r#"'","vendor'"#, 0),
+            ("__spilled_root__", 0),
+        ] {
+            let (got, general) = (ids(&clp, filter), ids(&plain, filter));
+            if got.len() != want || got != general {
+                wrong.push(format!("{filter}: {} rows, not {want} ({} without CLP)", got.len(), general.len()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Stages after the filter read the tail as well.
+        for query in [
+            "unmapped.vendor.count=7 | stats count by unmapped.vendor.image | sort unmapped.vendor.image",
+            r#"* | where unmapped.vendor.count > 50 | stats count, dc(unmapped.vendor.session) as s by unmapped.vendor.count | sort unmapped.vendor.count"#,
+        ] {
+            let plan = parse_and_optimize(query).unwrap();
+            let run = |seg| engine.execute_plan(&plan, &[Arc::clone(seg)], &rbac).unwrap().0.rows;
+            assert!(!run(&clp).is_empty(), "{query}");
+            assert_eq!(run(&clp), run(&plain), "{query}");
+        }
+    }
+
+    /// NAN-6179: the evaluator reads the encoder's own columns only from the decoded stripe, so
+    /// they must never be handed over as raw text, whatever codec the writer picked.
+    #[test]
+    fn clp_coded_source_type_column_still_filters() {
+        let records: Vec<OcsfRecord> = (0..4_096u64)
+            .map(|i| {
+                let source = (1 + i as u16, format!("feed-{i:05}"));
+                network_event(i, source, json!({ "class_uid": 4001, "activity_id": i % 7 }))
+            })
+            .collect();
+        let (clp, plain) = clp_and_plain_segments(records, COL_SOURCE_TYPE);
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        for (query, want) in [
+            (r#"source_type="feed-00017" | stats count"#, 1),
+            (r#"source_type="*-0001*" | stats count"#, 10),
+            (r#"source_type!="feed-00017" | stats count"#, 4_095),
+            ("feed-00017 | stats count", 1),
+        ] {
+            let plan = parse_and_optimize(query).unwrap();
+            for seg in [&clp, &plain] {
+                let (res, _) = engine
+                    .execute_plan(&plan, &[Arc::clone(seg)], &RbacScope::unrestricted())
+                    .unwrap();
+                assert_eq!(res.rows[0]["count"], json!(want), "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn nan_6193_tier_a_timechart_by_header_fields_and_hybrid_parity() {
+        let day0: i64 = 1_780_012_800_000; // 2026-05-29T00:00:00Z + offset inside UTC day
+        let day_ms: i64 = 86_400_000;
+        let mk_seg = |seg_id: &str, recs: Vec<OcsfRecord>| -> Arc<SegmentReader> {
+            let (bytes, _) = SegmentWriter::write_to_vec(
+                recs,
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    tenant_id: "default".into(),
+                    stripe_rows: 16,
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            Arc::new(SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap())
+        };
+        let mk_rec = |ts: i64, cls: u32, stid: u16, src: &str, seq: u64| OcsfRecord {
+            id: mint_uuidv8(ts, cls, stid, seq),
+            event_time_ms: ts,
+            ingest_time_ms: ts,
+            class_uid: cls,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: stid,
+            source_type: src.to_string(),
+            payload: json!({
+                "class_uid": cls,
+                "time": ts,
+                "metadata": { "log_source": src },
+                "message": format!("{src}-{seq}"),
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+
+        // 3 single-day segments across 2 UTC days, 2 classes, 2 sources (including a multi-source seg)
+        let seg_d0_sysmon = mk_seg(
+            "tc_d0_sysmon",
+            (0..20u64)
+                .map(|i| mk_rec(day0 + 1_000 + (i as i64) * 1_000, 1007, 1, "sysmon", i + 1))
+                .collect(),
+        );
+        let seg_d0_net = mk_seg(
+            "tc_d0_net",
+            (0..12u64)
+                .map(|i| mk_rec(day0 + 50_000 + (i as i64) * 1_000, 4001, 2, "zeek", i + 1))
+                .chain((0..8u64).map(|i| {
+                    mk_rec(day0 + 90_000 + (i as i64) * 1_000, 4001, 3, "palo_alto", i + 100)
+                }))
+                .collect(),
+        );
+        let seg_d1_sysmon = mk_seg(
+            "tc_d1_sysmon",
+            (0..15u64)
+                .map(|i| {
+                    mk_rec(
+                        day0 + day_ms + 5_000 + (i as i64) * 1_000,
+                        1007,
+                        1,
+                        "sysmon",
+                        i + 200,
+                    )
+                })
+                .collect(),
+        );
+
+        let pure_segs = vec![
+            Arc::clone(&seg_d0_sysmon),
+            Arc::clone(&seg_d0_net),
+            Arc::clone(&seg_d1_sysmon),
+        ];
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::unrestricted();
+
+        for q in [
+            "* | timechart span=1d count() by class_uid",
+            "* | timechart span=1d count() by class_uid, class_uid",
+            "* | timechart span=1d count(), max(event_time_ms) as latest by class_uid",
+            "* | timechart span=1d count() by source_type",
+            "* | timechart span=1d count() by metadata.log_source",
+            "* | timechart span=1d count() by class_uid | sort -count, class_uid | head 10",
+        ] {
+            let plan = parse_and_optimize(q).unwrap();
+            let (res, stats) = engine.execute_plan(&plan, &pure_segs, &rbac).unwrap();
+            let (g2, _) = engine.execute_plan_forced_gear2(&plan, &pure_segs, &rbac).unwrap();
+            assert_eq!(
+                res.executed_gear, EXECUTED_GEAR_HEADER_ONLY,
+                "expected pure Tier-A header-only for `{q}`"
+            );
+            assert_eq!(stats.stripes_scanned, 0, "expected 0 stripes scanned for `{q}`");
+            assert_eq!(res.columns, g2.columns, "Tier-A columns must match Gear-2 for `{q}`");
+            assert_eq!(res.rows, g2.rows, "Tier-A must match Gear-2 for `{q}`");
+        }
+        // Single-source segments resolve `max(event_time_ms) by source_type` purely in Tier-A,
+        // while multi-source segments (`seg_d0_net`) safely execute Hybrid Tier-A + Tier-B so
+        // per-source time extrema are never approximated from segment-wide bounds!
+        {
+            let q = "* | timechart span=1d count(), max(event_time_ms) as latest by source_type";
+            let plan = parse_and_optimize(q).unwrap();
+            let single_only = vec![Arc::clone(&seg_d0_sysmon), Arc::clone(&seg_d1_sysmon)];
+            let (res_s, stats_s) = engine.execute_plan(&plan, &single_only, &rbac).unwrap();
+            let (g2_s, _) = engine.execute_plan_forced_gear2(&plan, &single_only, &rbac).unwrap();
+            assert_eq!(res_s.executed_gear, EXECUTED_GEAR_HEADER_ONLY);
+            assert_eq!(stats_s.stripes_scanned, 0);
+            assert_eq!(res_s.rows, g2_s.rows);
+
+            let (res_m, _) = engine.execute_plan(&plan, &pure_segs, &rbac).unwrap();
+            let (g2_m, _) = engine.execute_plan_forced_gear2(&plan, &pure_segs, &rbac).unwrap();
+            assert_eq!(res_m.rows, g2_m.rows);
+        }
+
+        // Hybrid Tier-A + Tier-B: add a multi-day straddling segment + schema-drifted Int64 metadata.log_source
+        let seg_straddle = mk_seg(
+            "tc_straddle_multi_day",
+            vec![
+                mk_rec(day0 + 500_000, 1007, 1, "sysmon", 501),
+                mk_rec(day0 + day_ms + 500_000, 1007, 1, "sysmon", 502),
+                OcsfRecord {
+                    id: mint_uuidv8(day0 + day_ms + 600_000, 1007, 4, 503),
+                    event_time_ms: day0 + day_ms + 600_000,
+                    ingest_time_ms: day0 + day_ms + 600_000,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 4,
+                    source_type: "legacy_num".into(),
+                    payload: json!({
+                        "class_uid": 1007,
+                        "time": day0 + day_ms + 600_000,
+                        "metadata": { "log_source": 42i64 },
+                        "message": "drifted",
+                    }),
+                    wire_bytes: 128,
+                    matched_rule_ids: Vec::new(),
+                },
+            ],
+        );
+        let mut hybrid_segs = pure_segs;
+        hybrid_segs.push(seg_straddle);
+
+        for q in [
+            "* | timechart span=1d count() by class_uid",
+            "* | timechart span=1d count() by source_type",
+            "* | timechart span=1d count() by metadata.log_source",
+        ] {
+            let plan = parse_and_optimize(q).unwrap();
+            let (res, stats) = engine.execute_plan(&plan, &hybrid_segs, &rbac).unwrap();
+            let (g2, _) = engine
+                .execute_plan_forced_gear2(&plan, &hybrid_segs, &rbac)
+                .unwrap();
+            assert_eq!(res.rows, g2.rows, "Hybrid Tier-A+B must match Gear-2 for `{q}`");
+            assert!(
+                stats.stripes_scanned < 5,
+                "Hybrid Tier-A must scan ONLY straddling remainder stripes for `{q}`, got {}",
+                stats.stripes_scanned
+            );
+        }
+    }
+
+    #[test]
+    fn nan_6193_multivm_lazy_tier_a5_metadata_log_source_and_safety() {
+        let base_ts: i64 = 1_780_012_800_000;
+        let mk_seg_bytes = |seg_id: &str, recs: Vec<OcsfRecord>| -> (Vec<u8>, SegmentMeta) {
+            SegmentWriter::write_to_vec(
+                recs,
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    tenant_id: "default".into(),
+                    stripe_rows: 16,
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap()
+        };
+        let mk_rec = |ts: i64, cls: u32, stid: u16, src: &str, seq: u64, with_mls: bool| {
+            let mut payload = json!({
+                "class_uid": cls,
+                "time": ts,
+                "message": format!("{src}-{seq}"),
+            });
+            if with_mls {
+                payload["metadata"] = json!({ "log_source": src });
+            }
+            OcsfRecord {
+                id: mint_uuidv8(ts, cls, stid, seq),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: cls,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: stid,
+                source_type: src.to_string(),
+                payload,
+                wire_bytes: 128,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        // 1. Single-source segment with metadata.log_source
+        let (b_single, m_single) = mk_seg_bytes(
+            "mvm_single_mls",
+            (0..25u64)
+                .map(|i| mk_rec(base_ts + (i as i64) * 1_000, 1007, 1, "sysmon", i + 1, true))
+                .collect(),
+        );
+        // 2. Multi-source L2 segment (multiple sources in the SAME stripe via s_dir.id_ranges!)
+        let (b_multi, m_multi) = mk_seg_bytes(
+            "mvm_multi_mls",
+            (0..10u64)
+                .map(|i| mk_rec(base_ts + (i as i64) * 1_000, 4001, 2, "zeek", i + 100, true))
+                .chain((0..14u64).map(|i| {
+                    mk_rec(base_ts + 500 + (i as i64) * 1_000, 4001, 3, "palo_alto", i + 200, true)
+                }))
+                .collect(),
+        );
+
+        let wrap_remote = |bytes: Vec<u8>, meta: SegmentMeta, name: &str| -> Arc<LiveSegment> {
+            let shared = Arc::new(bytes);
+            LiveSegment::from_remote_opener(
+                meta,
+                name.to_string(),
+                Some(32),
+                Arc::new(move |_bypass| {
+                    Ok(Arc::new(SegmentReader::open_header(Arc::new(
+                        MemoryByteReader::new((*shared).clone()),
+                    ))?))
+                }),
+            )
+        };
+
+        let remote_live = vec![
+            wrap_remote(b_single.clone(), m_single.clone(), "mvm_single_mls.seg"),
+            wrap_remote(b_multi.clone(), m_multi.clone(), "mvm_multi_mls.seg"),
+        ];
+        // Multi-VM handles start with cached_schema() == None (so Tier-A falls through to Tier-A.5).
+        assert!(remote_live.iter().all(|s| s.cached_schema().is_none()));
+
+        let open_clean: Vec<Arc<SegmentReader>> = [&b_single, &b_multi]
+            .iter()
+            .map(|b| {
+                Arc::new(SegmentReader::open_header(Arc::new(MemoryByteReader::new((*b).clone()))).unwrap())
+            })
+            .collect();
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::unrestricted();
+
+        for q in [
+            "* | stats count() by metadata.log_source | sort -count, metadata.log_source",
+            "* | timechart span=1d count() by metadata.log_source",
+            "* | stats count() by class_uid, metadata.log_source | sort class_uid, metadata.log_source",
+        ] {
+            let plan = parse_and_optimize(q).unwrap();
+            let telem = Arc::new(QueryTelemetry::default());
+            let res = match engine
+                .execute_plan_over_live_segments_with_cancel(
+                    &plan,
+                    &remote_live,
+                    &rbac,
+                    Some(Arc::clone(&telem)),
+                    None,
+                )
+                .unwrap()
+            {
+                LivePlanExecutionOutcome::Completed { result, .. } => result,
+                LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                    panic!("unexpected Gear-2 escalation for `{q}`")
+                }
+            };
+            let (g2, _) = engine
+                .execute_plan_forced_gear2(&plan, &open_clean, &rbac)
+                .unwrap();
+            assert_eq!(res.rows, g2.rows, "Tier-A.5 lazy result must match Gear-2 for `{q}`");
+            assert_eq!(
+                telem.snapshot().decompressed_bytes,
+                0,
+                "Tier-A.5 must resolve `{q}` with 0 bytes column decompression on Multi-VM lazy segments"
+            );
+        }
+
+        // Safety: synthetic segment lacking metadata.log_source + schema-drifted Int64 segment
+        let (b_no_mls, m_no_mls) = mk_seg_bytes(
+            "mvm_no_mls",
+            (0..5u64)
+                .map(|i| mk_rec(base_ts + (i as i64) * 1_000, 4002, 5, "synthetic_no_mls", i + 300, false))
+                .collect(),
+        );
+        let (b_int_mls, m_int_mls) = mk_seg_bytes(
+            "mvm_int_mls",
+            (0..4u64)
+                .map(|i| OcsfRecord {
+                    id: mint_uuidv8(base_ts + (i as i64) * 1_000, 1007, 6, i + 400),
+                    event_time_ms: base_ts + (i as i64) * 1_000,
+                    ingest_time_ms: base_ts + (i as i64) * 1_000,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 6,
+                    source_type: "legacy_int_src".into(),
+                    payload: json!({
+                        "class_uid": 1007,
+                        "time": base_ts + (i as i64) * 1_000,
+                        "metadata": { "log_source": 99i64 },
+                        "message": "int-mls",
+                    }),
+                    wire_bytes: 128,
+                    matched_rule_ids: Vec::new(),
+                })
+                .collect(),
+        );
+        let mut unsafe_remote = vec![
+            wrap_remote(b_single.clone(), m_single, "mvm_single_mls.seg"),
+            wrap_remote(b_multi.clone(), m_multi, "mvm_multi_mls.seg"),
+            wrap_remote(b_no_mls.clone(), m_no_mls, "mvm_no_mls.seg"),
+            wrap_remote(b_int_mls.clone(), m_int_mls, "mvm_int_mls.seg"),
+        ];
+        let mut open_unsafe = open_clean;
+        open_unsafe.push(Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(b_no_mls))).unwrap(),
+        ));
+        open_unsafe.push(Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(b_int_mls))).unwrap(),
+        ));
+
+        let plan_safe =
+            parse_and_optimize("* | stats count() by metadata.log_source | sort -count, metadata.log_source")
+                .unwrap();
+        let res_safe = match engine
+            .execute_plan_over_live_segments_with_cancel(
+                &plan_safe,
+                &unsafe_remote,
+                &rbac,
+                None,
+                None,
+            )
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("unexpected Gear-2 escalation on mixed metadata.log_source safety test")
+            }
+        };
+        let (g2_safe, _) = engine
+            .execute_plan_forced_gear2(&plan_safe, &open_unsafe, &rbac)
+            .unwrap();
+        assert_eq!(
+            res_safe.rows, g2_safe.rows,
+            "missing & schema-drifted metadata.log_source must never falsely match source_type"
+        );
+        assert!(
+            res_safe
+                .rows
+                .iter()
+                .all(|r| r["metadata.log_source"] != json!("synthetic_no_mls")
+                    && r["metadata.log_source"] != json!("legacy_int_src")),
+            "must never substitute source_type for missing or schema-drifted metadata.log_source: {:?}",
+            res_safe.rows
+        );
+
+        // P0-2 / P3-9 soundness checks:
+        // (a) Legacy stripe with `null_count: None` on `metadata.log_source` MUST fail closed!
+        let mut legacy_s_dir = open_unsafe[0].footer().stripes[0].clone();
+        assert!(
+            stripe_has_string_metadata_log_source(&legacy_s_dir),
+            "freshly written non-null string metadata.log_source stripe must have null_count == Some(0)"
+        );
+        legacy_s_dir
+            .columns
+            .get_mut("metadata.log_source")
+            .unwrap()
+            .null_count = None;
+        assert!(
+            !stripe_has_string_metadata_log_source(&legacy_s_dir),
+            "legacy stripe with unknown null_count: None MUST fail closed"
+        );
+        // (b) Overlapping / unsorted `id_ranges` MUST fail closed in `stripe_header_source_counts`.
+        let mut bad_ranges_dir = open_unsafe[1].footer().stripes[0].clone();
+        let rc = bad_ranges_dir.row_count;
+        bad_ranges_dir.id_ranges = vec![
+            (2, 0, rc, [0u8; 16], [0u8; 16]),
+            (3, 0, rc, [0u8; 16], [0u8; 16]),
+        ];
+        let dummy_task = StripeTask {
+            seg_idx: 0,
+            stripe_idx: 0,
+            check_fuse: false,
+            check_proven_true: false,
+            source_hint_enforced_in_rows: false,
+            active_rows: None,
+        };
+        assert!(
+            stripe_header_source_counts(
+                &open_unsafe[1],
+                &bad_ranges_dir,
+                &dummy_task,
+                &rbac,
+                false,
+                false,
+                rc as usize,
+            )
+            .is_none(),
+            "overlapping s_dir.id_ranges must fail closed"
+        );
+        // (c) Multi-stripe `LiveSegment` where stripe 0 has valid string `metadata.log_source`
+        //     and stripe 1 omits or has NULL `metadata.log_source` MUST set
+        //     `all_stripes_non_null_string_metadata_log_source = false` even AFTER schema
+        //     hydration, and preserve exact Gear-2 parity!
+        let mixed_stripes_recs: Vec<OcsfRecord> = (0..16u64)
+            .map(|i| mk_rec(base_ts + (i as i64) * 1_000, 1007, 7, "mixed_mls_src", i + 600, true))
+            .chain((16..24u64).map(|i| {
+                // Stripe 1 omits `metadata.log_source` for half the rows (partial NULL)!
+                mk_rec(
+                    base_ts + (i as i64) * 1_000,
+                    1007,
+                    7,
+                    "mixed_mls_src",
+                    i + 600,
+                    i % 2 == 0,
+                )
+            }))
+            .collect();
+        let (b_mixed_stripes, m_mixed_stripes) =
+            mk_seg_bytes("mvm_mixed_stripes_mls", mixed_stripes_recs);
+        let mixed_open = Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(b_mixed_stripes.clone())))
+                .unwrap(),
+        );
+        assert!(mixed_open.footer().stripes.len() >= 2);
+        let mixed_live = wrap_remote(
+            b_mixed_stripes,
+            m_mixed_stripes,
+            "mvm_mixed_stripes_mls.seg",
+        );
+        // Force schema hydration via `open()` so `cached_schema()` is `Some(...)` (like Single-VM
+        // or warm Multi-VM handles) and verify `LiveSegmentSchema` still fails closed!
+        let _ = mixed_live.open().unwrap();
+        let hydrated_schema = mixed_live
+            .cached_schema()
+            .expect("schema hydrated after open()");
+        assert!(
+            !hydrated_schema.all_stripes_non_null_string_metadata_log_source,
+            "multi-stripe LiveSegment with NULL metadata.log_source in stripe 1 must fail closed"
+        );
+        assert!(
+            !is_header_only_stats_eligible_live_segments(
+                &plan_safe,
+                &[Arc::clone(&mixed_live)],
+                &rbac
+            ),
+            "LiveSegment Tier-A must NOT treat partially-null metadata.log_source segment as header-only"
+        );
+        let res_mixed_live = match engine
+            .execute_plan_over_live_segments_with_cancel(
+                &plan_safe,
+                &[mixed_live],
+                &rbac,
+                None,
+                None,
+            )
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("unexpected Gear-2 escalation on mixed-stripe LiveSegment")
+            }
+        };
+        let (g2_mixed_live, _) = engine
+            .execute_plan_forced_gear2(&plan_safe, &[mixed_open], &rbac)
+            .unwrap();
+        assert_eq!(
+            res_mixed_live.rows, g2_mixed_live.rows,
+            "mixed-stripe LiveSegment must match Gear-2 (including missing/null rows)"
+        );
+        let _ = &mut unsafe_remote;
+    }
+
+    #[test]
+    fn nan_6193_fused_non_empty_single_str_geoip_country_parity() {
+        let base_ts: i64 = 1_780_012_800_000;
+        let countries = [Some("US"), Some("DE"), Some(""), None, Some("GB"), Some("US")];
+        let net_recs: Vec<OcsfRecord> = (0..120u64)
+            .map(|i| {
+                let ts = base_ts + (i as i64) * 1_000;
+                let stid = if i % 3 == 0 { 2 } else { 1 };
+                let src = if stid == 2 { "zeek_conn" } else { "palo_alto" };
+                let mut src_ep = json!({ "ip": format!("203.0.113.{}", (i % 200) + 1) });
+                if let Some(c) = countries[(i as usize) % countries.len()] {
+                    src_ep["location"] = json!({ "country": c });
+                }
+                OcsfRecord {
+                    id: mint_uuidv8(ts, 4001, stid, i + 1),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: stid,
+                    source_type: src.to_string(),
+                    payload: json!({
+                        "class_uid": 4001,
+                        "time": ts,
+                        "src_endpoint": src_ep,
+                        "metadata": { "log_source": src },
+                    }),
+                    wire_bytes: 160,
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+        // Segment from unrelated class without `src_endpoint.location.country`
+        let proc_recs: Vec<OcsfRecord> = (0..30u64)
+            .map(|i| {
+                let ts = base_ts + (i as i64) * 1_000;
+                OcsfRecord {
+                    id: mint_uuidv8(ts, 1007, 3, i + 500),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 3,
+                    source_type: "sysmon".into(),
+                    payload: json!({
+                        "class_uid": 1007,
+                        "time": ts,
+                        "process": { "name": "sshd" },
+                        "metadata": { "log_source": "sysmon" },
+                    }),
+                    wire_bytes: 128,
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+
+        let mk = |seg_id: &str, recs: Vec<OcsfRecord>| {
+            let (bytes, _) = SegmentWriter::write_to_vec(
+                recs,
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    tenant_id: "default".into(),
+                    stripe_rows: 20,
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            Arc::new(SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap())
+        };
+        let segs = vec![mk("geo_net", net_recs), mk("geo_proc", proc_recs)];
+        let engine = QueryEngine::new(DuckDbConfig::default());
+
+        let lo = base_ts + 20_000;
+        let hi = base_ts + 95_000;
+        let restricted_rbac = RbacScope {
+            denied_source_type_ids: vec![2],
+            ..RbacScope::unrestricted()
+        };
+
+        for (label, rbac) in [
+            ("unrestricted", RbacScope::unrestricted()),
+            ("rbac_denied_zeek", restricted_rbac),
+        ] {
+            for q in [
+                r#"src_endpoint.location.country!="" | stats count() by src_endpoint.location.country | sort -count, src_endpoint.location.country"#.to_string(),
+                r#"NOT (src_endpoint.location.country="") | stats count() by src_endpoint.location.country | sort -count, src_endpoint.location.country"#.to_string(),
+                r#"class_uid=4001 AND src_endpoint.location.country!="" | stats count() by src_endpoint.location.country | sort -count, src_endpoint.location.country"#.to_string(),
+                format!(
+                    r#"event_time_ms >= {lo} AND event_time_ms <= {hi} AND src_endpoint.location.country!="" | stats count() by src_endpoint.location.country | sort -count, src_endpoint.location.country"#
+                ),
+            ] {
+                let plan = parse_and_optimize(&q).unwrap();
+                let (g1, _) = engine.execute_plan(&plan, &segs, &rbac).unwrap();
+                let (g2, _) = engine
+                    .execute_plan_forced_gear2(&plan, &segs, &rbac)
+                    .unwrap();
+                assert_eq!(g1.executed_gear, EXECUTED_GEAR_GEAR1_RUST, "{label}: {q}");
+                assert_eq!(
+                    g1.rows, g2.rows,
+                    "fused non-empty SingleStr must match Gear-2 ({label}): {q}"
+                );
+                assert!(
+                    g1.rows
+                        .iter()
+                        .all(|r| r["src_endpoint.location.country"] != json!("")),
+                    "empty country must be excluded ({label}): {:?}",
+                    g1.rows
+                );
+            }
+        }
+    }
+
+    /// f091: 62 `fillnull` stages of 8 new columns each. Every stage alone looks small.
+    pub(crate) fn f091_chained_fillnull() -> String {
+        let fill = "a".repeat(40);
+        (0..62usize).fold("* | stats count by k".to_string(), |q, s| {
+            let cols: Vec<String> = (s * 8..s * 8 + 8).map(|c| format!("c{c}")).collect();
+            format!(r#"{q} | fillnull value="{fill}" {}"#, cols.join(", "))
+        })
+    }
+
+    /// The stages of `q` after `stats`.
+    pub(crate) fn f091_tail(q: &str) -> Vec<PipeStage> {
+        crate::query::npl::parse_npl(q).unwrap().stages[1..].to_vec()
+    }
+
+    pub(crate) fn f091_rows(n: usize) -> (Vec<String>, Vec<Vec<TypedCell>>) {
+        let rows = (0..n).map(|i| vec![TypedCell::Str(format!("key{i}")), TypedCell::I64(1)]);
+        (vec!["k".into(), "count".into()], rows.collect())
+    }
+
+    pub(crate) const F091_NORMAL: [&str; 3] = [
+        r#"* | stats count by k | fillnull value="N/A" owner, team, severity"#,
+        r#"* | stats count by k | fillnull value="N/A" owner | fillnull value=0 score | table k, owner, score, note"#,
+        r#"* | stats count by k | fillnull value="N/A""#,
+    ];
+
+    #[test]
+    fn f091_free_cells_are_counted_per_query_hot_and_after_prevalence() {
+        let hot = |q: &str, n: usize| {
+            let (cols, rows) = f091_rows(n);
+            let none = PrevalenceEvalContext::NONE;
+            apply_post_agg_stages_columnar(cols, rows, &f091_tail(q), 1_000_000, "default", none).unwrap()
+        };
+        let tail = |q: &str, n: usize| {
+            let (columns, rows) = f091_rows(n);
+            let mut res = QueryResult {
+                rows: rows
+                    .into_iter()
+                    .map(|r| columns.iter().cloned().zip(r.iter().map(TypedCell::to_json_value)).collect())
+                    .collect(),
+                columns,
+                arrow_batches: Vec::new(),
+                gear: ExecutionGear::Gear2DuckDb,
+                executed_gear: EXECUTED_GEAR_GEAR2_DUCKDB.to_string(),
+                rows_scanned: 0,
+                elapsed_ms: 0.0,
+                generated_sql: None,
+                truncated: false,
+            };
+            apply_post_duckdb_prevalence_tail(
+                &mut res,
+                &f091_tail(q),
+                "default",
+                PrevalenceEvalContext::NONE,
+                1_000_000,
+            )
+            .map(|()| res.rows)
+        };
+        // 4,000 rows would become about 200 MB.
+        let chained = f091_chained_fillnull();
+        assert!(hot(&chained, 4_000).is_none(), "must go to Gear-2");
+        let err = tail(&chained, 4_000).unwrap_err().to_string();
+        assert!(err.contains("memory budget"), "{err}");
+        // One column whose name is long is copied into every row map.
+        let long = format!("* | stats count by k | fillnull value=0 {}", "n".repeat(100_000));
+        assert!(tail(&long, 4_000).is_err());
+
+        for q in F091_NORMAL {
+            let (table, _) = hot(q, GEAR1_MAX_GROUPS).unwrap_or_else(|| panic!("{q}"));
+            assert_eq!(table.rows.len(), GEAR1_MAX_GROUPS, "{q}");
+            let rows = tail(q, GEAR1_MAX_GROUPS).unwrap_or_else(|e| panic!("{q}: {e}"));
+            assert_eq!(rows.len(), GEAR1_MAX_GROUPS, "{q}");
+            if q.contains("owner") {
+                let owner = table.columns.iter().position(|c| c == "owner").unwrap();
+                assert!(table.rows.iter().all(|r| r[owner].to_json_value() == json!("N/A")), "{q}");
+                assert!(rows.iter().all(|r| r["owner"] == json!("N/A")), "{q}");
+            }
+        }
+    }
+
+    /// f239: metadata without source IDs says nothing about which sources a caller may see, so
+    /// the visible columns of one caller must not be kept for the next.
+    #[test]
+    fn f239_visible_columns_are_not_shared_when_the_sources_are_unknown() {
+        let meta = SegmentMeta {
+            segment_id: "f239-no-sources".to_string(),
+            path: String::new(),
+            tenant_id: "tenant-a".to_string(),
+            class_uid: 1007,
+            ocsf_version: crate::types::OcsfVersion::V1_10,
+            min_event_time_ms: 0,
+            max_event_time_ms: 1,
+            row_count: 2,
+            stripe_count: 1,
+            raw_wire_bytes: 0,
+            segment_file_bytes: 0,
+            source_type_ids: Vec::new(),
+            section_bytes: BTreeMap::new(),
+            enrichment_provenance: Vec::new(),
+            source_type_counts: BTreeMap::new(),
+            source_type_names: BTreeMap::new(),
+        };
+        let ids = |ids: &[u16]| RbacScope::for_tenant_allowlist("tenant-a", ids.to_vec());
+        let callers = [(ids(&[]), None), (ids(&[10]), Some("edr_only")), (ids(&[20]), Some("payroll"))];
+        // Each order gets its own segment hash, so the process-wide cache starts empty.
+        for (n, order) in [[0, 1, 2], [0, 2, 1], [1, 2, 0], [2, 1, 0]].into_iter().enumerate() {
+            for i in order {
+                let (rbac, own) = &callers[i];
+                let want: HashSet<String> = own.iter().map(|c| c.to_string()).collect();
+                let got = visible_columns_with(&meta, 1, [0xf0 + n as u8; 32], rbac, || Some(want.clone()));
+                assert_eq!(*got.unwrap(), want, "order {order:?}, caller {i}");
+            }
+        }
+        // Another tenant sees nothing, with or without a source restriction.
+        for rbac in [
+            RbacScope::for_tenant_allowlist("tenant-b", vec![10]),
+            RbacScope { tenant_id: Some("tenant-b".into()), ..RbacScope::unrestricted() },
+        ] {
+            let got = visible_columns_with(&meta, 1, [0xef; 32], &rbac, || panic!("must not read"));
+            assert!(got.unwrap().is_empty());
+        }
     }
 }

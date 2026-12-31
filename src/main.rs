@@ -5,9 +5,12 @@
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// Configure aggressive dirty/muzzy page decay and cap arena count (`narenas:8`) so boot-time VRL
-/// compilation and compaction spikes return pages promptly to the OS without per-vCPU arena bloat.
-/// Symbol `_rjem_malloc_conf` matches `tikv-jemalloc-sys`'s default `--with-jemalloc-prefix=_rjem_`
-/// (keeping DuckDB/C++ system malloc untouched).
+/// compilation and compaction spikes return pages promptly to the OS without per-vCPU arena bloat
+/// on tight-RAM containers (jemalloc reads host CPU count rather than cgroup quotas, so an uncapped
+/// default would create `4 * host_cpus` arenas on a 2–4 GiB container). Per-thread `tcache` serves
+/// fast-path Rust allocations lock-free; operators on dedicated 32+ vCPU nodes can override via
+/// `_RJEM_MALLOC_CONF=narenas:...`. Symbol `_rjem_malloc_conf` matches `tikv-jemalloc-sys`'s
+/// default `--with-jemalloc-prefix=_rjem_` (keeping DuckDB/C++ system malloc untouched).
 #[cfg(target_os = "linux")]
 #[used]
 #[allow(non_upper_case_globals)]
@@ -69,19 +72,20 @@ use nano_spool::storage::multivm::{
 use nano_spool::storage::otel_store::{OtelStore, OtelStoreConfig, DEFAULT_MAX_OTEL_BYTES};
 use nano_spool::storage::{
     rebuild_catalog_from_object_store_with_uri_base, reparse_segments_in_dir,
-    resolve_prevalence_snapshot_object_key, run_compactor_daemon,
-    serve_stateless_search_with_tokens, CatalogRebuildReport,
-    ColdTierConfig, CompactorGcConfig, DiskPressureConfig, DistributedCompactorGc,
-    LiveIngestConfig, LiveIngestHandle, LiveIngestPipeline, LiveOcsfStore, MultiVmConfig,
-    MultiVmFlusherConfig, MultiVmIngestFlusher, MultiVmIngestHandle, NodeRole, NvmeLruCache,
-    PrevalenceSyncLoop, ReparseOptions, ScopedInternalTokens, SegmentFormat, SegmentReader,
-    StatelessSearchNode, StorageError, WriterConfig, DEFAULT_COLD_CACHE_MAX_BYTES,
-    DEFAULT_COMPACTOR_INTERVAL_SECS, DEFAULT_COMPACT_THRESHOLD,
-    DEFAULT_DISTRIBUTED_COMPACT_MIN_SEGMENTS, DEFAULT_FLUSH_SECS, DEFAULT_GC_GRACE_SECS,
-    DEFAULT_L2_COMPACT_THRESHOLD, DEFAULT_MAX_WAL_BYTES,
-    DEFAULT_MULTI_VM_GC_GRACE_SECS, DEFAULT_MULTI_VM_ORPHAN_GRACE_SECS,
-    DEFAULT_MULTI_VM_PREVALENCE_UPLOAD_INTERVAL_SECS, DEFAULT_ORPHAN_MIN_AGE_SECS,
-    DEFAULT_PREVALENCE_SYNC_INTERVAL_SECS, DEFAULT_RETENTION_CHECK_SECS,
+    resolve_compactor_batch_caps_from_env, resolve_prevalence_snapshot_object_key,
+    run_compactor_daemon, run_prevalence_backfill, serve_stateless_search_with_tokens,
+    CatalogRebuildReport, ColdTierConfig, CompactorGcConfig, DiskPressureConfig,
+    DistributedCompactorGc, LiveIngestConfig, LiveIngestHandle, LiveIngestPipeline, LiveOcsfStore,
+    MultiVmConfig, MultiVmFlusherConfig, MultiVmIngestFlusher, MultiVmIngestHandle, NodeRole,
+    NvmeLruCache, PrevalenceBackfillConfig, PrevalenceBackfillReport, PrevalenceSyncLoop,
+    PrevalenceSyncOutcome, ReparseOptions, ScopedInternalTokens, SegmentFormat, SegmentReader,
+    StatelessSearchNode, StorageError, WriterConfig, DEFAULT_BACKFILL_WINDOW_DAYS,
+    DEFAULT_COLD_CACHE_MAX_BYTES, DEFAULT_COMPACTOR_INTERVAL_SECS, DEFAULT_COMPACT_THRESHOLD,
+    DEFAULT_DISTRIBUTED_COMPACT_MIN_SEGMENTS, DEFAULT_FLUSH_ROWS, DEFAULT_FLUSH_SECS,
+    DEFAULT_GC_GRACE_SECS, DEFAULT_MAX_WAL_BYTES, DEFAULT_MULTI_VM_GC_GRACE_SECS,
+    DEFAULT_MULTI_VM_ORPHAN_GRACE_SECS, DEFAULT_MULTI_VM_PREVALENCE_UPLOAD_INTERVAL_SECS,
+    DEFAULT_ORPHAN_MIN_AGE_SECS, DEFAULT_PREVALENCE_SYNC_INTERVAL_SECS,
+    DEFAULT_RETENTION_CHECK_SECS, MAX_BACKFILL_WINDOW_DAYS, MIN_BACKFILL_WINDOW_DAYS,
 };
 use nano_spool::types::{OcsfRecord, OcsfVersion, RbacScope};
 use serde::Deserialize;
@@ -134,10 +138,10 @@ enum Cmd {
         /// Optional output directory to persist received events as `OCSF-Seg v1` `.seg` files via live rolling flush (alias: `--data-dir`).
         #[arg(long, alias = "data-dir")]
         out_dir: Option<PathBuf>,
-        /// Rolling flush threshold (rows per `(class_uid, ocsf_version)` bucket) for bounded-RAM live persistence.
-        #[arg(long, default_value_t = 65_536)]
-        flush_rows: usize,
-        /// Periodic rolling flush interval in seconds so low-rate live events become searchable quickly (default: `5`; env: `NANO_OCSF_FLUSH_SECS`).
+        /// Rolling flush threshold (rows per `(class_uid, ocsf_version)` bucket) for bounded-RAM live persistence (default: `auto` starting at `65536`; env: `NANO_OCSF_FLUSH_ROWS`).
+        #[arg(long)]
+        flush_rows: Option<usize>,
+        /// Periodic rolling flush interval in seconds so low-rate live events become searchable quickly (default: `auto` starting at `5`; env: `NANO_OCSF_FLUSH_SECS`).
         #[arg(long)]
         flush_secs: Option<u64>,
         /// Enable crash-safe local NVMe Zstd WAL (`fsync` before HTTP 200 OK) and boot recovery.
@@ -368,6 +372,44 @@ enum Cmd {
         #[arg(long)]
         cold_tier_path_style: Option<bool>,
     },
+    /// Seed or losslessly merge fleet prevalence (`prevalence.snap` + `.state` + optional `.prev`
+    /// disk index) by streaming historical `.seg`/`.nseg`/`.parquet` segments within `--window-days`
+    /// (`NAN-6429`).
+    BackfillPrevalence {
+        /// Local data directory containing `.seg`/`.nseg` segments and `prevalence.snap` (alias: `--data-dir`; env: `NANO_OCSF_DATA_DIR`, required if unset).
+        #[arg(long, alias = "data-dir")]
+        out_dir: Option<PathBuf>,
+        /// Rolling prevalence lookback window in days (default: `30`, clamped to `1..=90`).
+        #[arg(long, default_value_t = DEFAULT_BACKFILL_WINDOW_DAYS)]
+        window_days: u32,
+        /// Optional object store URL (`file:///path`, `s3://bucket/prefix`, `r2://...`, `rustfs://...`, `gs://...`, `az://...`; alias: `--object-store-uri`; env: `NANO_OBJECT_STORE_URL` / `NANO_OBJECT_STORE_URI` / `NANO_COLD_TIER_BUCKET_URI` / `NANO_COLD_TIER_URI`).
+        #[arg(long, alias = "object-store-uri")]
+        object_store_url: Option<String>,
+        /// Optional logical object key prefix inside the bucket/directory (alias: `--prefix`; env: `NANO_OBJECT_STORE_KEY_PREFIX` / `NANO_OBJECT_STORE_PREFIX` / `NANO_COLD_TIER_PREFIX`).
+        #[arg(long, alias = "prefix")]
+        key_prefix: Option<String>,
+        /// Optional safety cap on maximum eligible segments scanned (for bounded or test runs).
+        #[arg(long)]
+        max_segments: Option<usize>,
+        /// Scan segments and report stats without writing local snapshots or uploading to object storage.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Optional object store provider override (`local` | `s3` | `gcs` | `azure` | `r2` | `rustfs`; env: `NANO_COLD_TIER_PROVIDER`).
+        #[arg(long)]
+        cold_tier_provider: Option<String>,
+        /// Optional S3-compatible endpoint override (env: `NANO_COLD_TIER_ENDPOINT`).
+        #[arg(long)]
+        cold_tier_endpoint: Option<String>,
+        /// Optional bucket/container override (env: `NANO_COLD_TIER_BUCKET`).
+        #[arg(long)]
+        cold_tier_bucket: Option<String>,
+        /// Optional signing region override (env: `NANO_COLD_TIER_REGION`).
+        #[arg(long)]
+        cold_tier_region: Option<String>,
+        /// Optional path-style addressing override (env: `NANO_COLD_TIER_PATH_STYLE`).
+        #[arg(long)]
+        cold_tier_path_style: Option<bool>,
+    },
     /// Run the Binary Proof-of-Life Gates (1..=6) via `ocsf_bench`.
     Gates {
         /// Total rows for Gate 1–3 corpus generation.
@@ -459,6 +501,48 @@ fn resolve_env_u64(cli_val: Option<u64>, env_key: &str, default: u64) -> Result<
     }
 }
 
+/// Resolve the maximum WAL byte cap (`--max-wal-bytes` / `NANO_OCSF_MAX_WAL_BYTES`) for `wal_dir`
+/// (`NAN-6247`, Fable P2-3 / R2 P1-1):
+/// - Explicit CLI `--max-wal-bytes` (including `0`) is preserved verbatim.
+/// - Explicit non-empty, non-`"auto"` `NANO_OCSF_MAX_WAL_BYTES` (`"0"`, raw byte count, or human
+///   memory string like `"32GiB"` / `"32Gi"`) is preserved verbatim; invalid strings fail closed.
+/// - Unset, empty, or `"auto"` scales from the WAL directory filesystem capacity + existing WAL
+///   directory usage via [`nano_budget::disk_budget`] and
+///   [`nano_spool::storage::auto_wal_cap_bytes_for_budget`]
+///   (`clamp(min(25% of WAL FS, available + existing WAL), 256 MiB, 64 GiB)` — matching
+///   `configured_max_wal_bytes_for_dir`), falling back to [`DEFAULT_MAX_WAL_BYTES`] (`2 GiB`) when
+///   `wal_dir` is absent or `statvfs` is unavailable.
+fn resolve_max_wal_bytes_for_dir(
+    cli_val: Option<u64>,
+    env_raw: Option<&str>,
+    wal_dir: Option<&std::path::Path>,
+) -> Result<u64> {
+    if let Some(v) = cli_val {
+        return Ok(v);
+    }
+    if let Some(raw) = env_raw {
+        let trimmed = raw.trim();
+        if !nano_budget::is_auto_or_empty(trimmed) {
+            if trimmed == "0" {
+                return Ok(0);
+            }
+            return nano_budget::parse_human_memory_bytes_u64(trimmed).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid NANO_OCSF_MAX_WAL_BYTES={raw:?} (expected `auto`, `0`, byte count, or memory size like `32GiB`/`32Gi`)"
+                )
+            });
+        }
+    }
+    Ok(wal_dir
+        .and_then(|dir| {
+            let existing_wal_bytes = nano_budget::dir_usage_bytes(dir);
+            nano_budget::disk_budget(dir).map(|d| {
+                nano_spool::storage::auto_wal_cap_bytes_for_budget(d, existing_wal_bytes)
+            })
+        })
+        .unwrap_or(DEFAULT_MAX_WAL_BYTES))
+}
+
 fn resolve_env_u64_multi(cli_val: Option<u64>, env_keys: &[&str], default: u64) -> Result<u64> {
     if let Some(v) = cli_val {
         return Ok(v);
@@ -504,16 +588,79 @@ fn resolve_env_bool(cli_val: Option<bool>, env_key: &str, default: bool) -> Resu
     }
 }
 
-fn resolve_env_usize(cli_val: Option<usize>, env_key: &str, default: usize) -> Result<usize> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedFlushSetting<T> {
+    value: T,
+    pinned: bool,
+}
+
+fn resolve_flush_secs_setting(
+    cli_val: Option<u64>,
+    env_raw: Option<&str>,
+) -> Result<ResolvedFlushSetting<u64>> {
+    if let Some(v) = cli_val {
+        return Ok(ResolvedFlushSetting {
+            value: v,
+            pinned: true,
+        });
+    }
+    match env_raw {
+        Some(raw) if !nano_budget::is_auto_or_empty(raw) => {
+            let parsed = raw.trim().parse::<u64>().with_context(|| {
+                format!("invalid NANO_OCSF_FLUSH_SECS={raw:?} (expected u64 or \"auto\")")
+            })?;
+            Ok(ResolvedFlushSetting {
+                value: parsed,
+                pinned: true,
+            })
+        }
+        _ => Ok(ResolvedFlushSetting {
+            value: DEFAULT_FLUSH_SECS,
+            pinned: false,
+        }),
+    }
+}
+
+fn resolve_flush_rows_setting(
+    cli_val: Option<usize>,
+    env_raw: Option<&str>,
+) -> Result<ResolvedFlushSetting<usize>> {
+    if let Some(v) = cli_val {
+        return Ok(ResolvedFlushSetting {
+            value: v,
+            pinned: true,
+        });
+    }
+    match env_raw {
+        Some(raw) if !nano_budget::is_auto_or_empty(raw) => {
+            let parsed = raw.trim().parse::<usize>().with_context(|| {
+                format!("invalid NANO_OCSF_FLUSH_ROWS={raw:?} (expected usize or \"auto\")")
+            })?;
+            Ok(ResolvedFlushSetting {
+                value: parsed,
+                pinned: true,
+            })
+        }
+        _ => Ok(ResolvedFlushSetting {
+            value: DEFAULT_FLUSH_ROWS,
+            pinned: false,
+        }),
+    }
+}
+
+fn resolve_l2_compact_threshold(
+    cli_val: Option<usize>,
+    env_raw: Option<&str>,
+    budget: &nano_budget::RuntimeResourceBudget,
+) -> Result<usize> {
     if let Some(v) = cli_val {
         return Ok(v);
     }
-    match std::env::var(env_key) {
-        Ok(raw) if !nano_budget::is_auto_or_empty(&raw) => raw
-            .trim()
-            .parse::<usize>()
-            .with_context(|| format!("invalid {env_key}={raw:?} (expected usize or \"auto\")")),
-        _ => Ok(default),
+    match env_raw {
+        Some(raw) if !nano_budget::is_auto_or_empty(raw) => raw.trim().parse::<usize>().with_context(|| {
+            format!("invalid NANO_OCSF_L2_COMPACT_THRESHOLD={raw:?} (expected usize or \"auto\")")
+        }),
+        _ => Ok(budget.compactor_l2_compact_threshold()),
     }
 }
 
@@ -787,7 +934,9 @@ fn build_compactor_gc_config(
 /// Enforces exact object-store key alignment with `PrevalenceSyncLoop` (`prevalence_object_key`)
 /// and `EntityDirectorySyncLoop` (`object_prefix`), and bounds CPU/RAM (`compaction_workers = 1`,
 /// `sharded_workers_enabled = false`, `compaction_cycle_budget_secs <= 15`,
-/// `max_chunks_per_cycle <= 8`).
+/// `max_chunks_per_cycle <= 8`, `max_batch_raw_wire_bytes <= 128 MiB`,
+/// `max_batch_wire_bytes <= 32 MiB`, `max_ast_heap_bytes_override <= min(15% RAM, 1 GiB)` so
+/// colocated compaction never pushes an ingest pod over its `<= 72%` memory envelope; `NAN-6266`).
 #[allow(clippy::too_many_arguments)]
 fn build_embedded_compactor_gc_config(
     node_id: &str,
@@ -803,6 +952,7 @@ fn build_embedded_compactor_gc_config(
     orphan_grace_secs: u64,
     prevalence_publish_secs: u64,
     eff_cold_tier: &ColdTierConfig,
+    batch_caps: nano_spool::storage::ResolvedCompactorBatchCaps,
 ) -> CompactorGcConfig {
     let mut comp_cfg = build_compactor_gc_config(
         node_id,
@@ -837,10 +987,37 @@ fn build_embedded_compactor_gc_config(
     } else {
         comp_cfg.max_chunks_per_cycle.min(8)
     };
+    // NAN-6266: Embedded compactor shares RAM with `--role ingest` (which already budgets ~50% RAM
+    // for memtable + seal scratch), so apply `batch_caps` and cap batch raw/wire sizes and AST
+    // heap conservatively (`<= 128 MiB` raw, `<= 32 MiB` wire, `<= clamp(15% RAM, 64 MiB, 1 GiB)`
+    // AST; treating `0` = unlimited as the conservative cap) in one place on all pod sizes.
+    const EMBEDDED_MAX_BATCH_RAW_BYTES: u64 = 128 * 1024 * 1024;
+    const EMBEDDED_MAX_BATCH_WIRE_BYTES: u64 = 32 * 1024 * 1024;
+    comp_cfg.max_batch_rows = batch_caps.max_batch_rows;
+    comp_cfg.max_batch_raw_wire_bytes = if batch_caps.max_batch_raw_wire_bytes == 0 {
+        EMBEDDED_MAX_BATCH_RAW_BYTES
+    } else {
+        batch_caps
+            .max_batch_raw_wire_bytes
+            .min(EMBEDDED_MAX_BATCH_RAW_BYTES)
+    };
+    comp_cfg.max_batch_wire_bytes = if batch_caps.max_batch_wire_bytes == 0 {
+        EMBEDDED_MAX_BATCH_WIRE_BYTES
+    } else {
+        batch_caps
+            .max_batch_wire_bytes
+            .min(EMBEDDED_MAX_BATCH_WIRE_BYTES)
+    };
+    comp_cfg.max_ast_heap_bytes_override = Some(
+        nano_spool::storage::catalog::embedded_compactor_max_ast_heap_bytes(
+            nano_spool::sizing::effective_container_memory_bytes(),
+        ),
+    );
     comp_cfg.behavior_ledger_enabled = true;
     comp_cfg.behavior_ledger_publish_min_interval_secs =
         nano_spool::storage::behavior_ledger::DEFAULT_BEHAVIOR_CHECKPOINT_MIN_INTERVAL_SECS;
     comp_cfg.behavior_ledger_budget = nano_spool::sizing::resolved_behavior_ledger_budget();
+    comp_cfg.behavior_delta_fold_budget = nano_spool::sizing::resolved_behavior_delta_fold_budget();
     comp_cfg
 }
 
@@ -1938,6 +2115,174 @@ async fn execute_rebuild_catalog(
     .await
 }
 
+#[derive(Debug, Clone, Default)]
+struct BackfillPrevalenceCliArgs {
+    out_dir: Option<PathBuf>,
+    window_days: u32,
+    object_store_url: Option<String>,
+    key_prefix: Option<String>,
+    max_segments: Option<usize>,
+    dry_run: bool,
+    cold_tier_provider: Option<String>,
+    cold_tier_endpoint: Option<String>,
+    cold_tier_bucket: Option<String>,
+    cold_tier_region: Option<String>,
+    cold_tier_path_style: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedBackfillPrevalence {
+    out_dir: PathBuf,
+    window_days: u32,
+    object_store_cfg: Option<ColdTierConfig>,
+    key_prefix: String,
+    max_segments: Option<usize>,
+    dry_run: bool,
+}
+
+fn resolve_backfill_prevalence_from_lookup<F>(
+    args: &BackfillPrevalenceCliArgs,
+    lookup: F,
+) -> Result<ResolvedBackfillPrevalence>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let get = |k: &str| -> Option<String> {
+        lookup(k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let clean_opt = |v: &Option<String>| -> Option<String> {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let out_dir = args
+        .out_dir
+        .clone()
+        .or_else(|| get("NANO_OCSF_DATA_DIR").map(PathBuf::from))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "backfill-prevalence requires --out-dir or NANO_OCSF_DATA_DIR"
+            )
+        })?;
+
+    if args.max_segments == Some(0) {
+        bail!("--max-segments must be >= 1");
+    }
+
+    if args.window_days == 0 {
+        bail!(
+            "--window-days must be between {MIN_BACKFILL_WINDOW_DAYS} and {MAX_BACKFILL_WINDOW_DAYS}"
+        );
+    }
+    let window_days = args
+        .window_days
+        .clamp(MIN_BACKFILL_WINDOW_DAYS, MAX_BACKFILL_WINDOW_DAYS);
+
+    let eff_uri = clean_opt(&args.object_store_url)
+        .or_else(|| get("NANO_OBJECT_STORE_URL"))
+        .or_else(|| get("NANO_OBJECT_STORE_URI"))
+        .or_else(|| get("NANO_COLD_TIER_BUCKET_URI"))
+        .or_else(|| get("NANO_COLD_TIER_URI"));
+    let eff_prefix = clean_opt(&args.key_prefix)
+        .or_else(|| get("NANO_OBJECT_STORE_KEY_PREFIX"))
+        .or_else(|| get("NANO_OBJECT_STORE_PREFIX"))
+        .or_else(|| get("NANO_COLD_TIER_PREFIX"));
+
+    let any_store_hint = eff_uri.is_some()
+        || clean_opt(&args.cold_tier_provider).is_some()
+        || clean_opt(&args.cold_tier_endpoint).is_some()
+        || clean_opt(&args.cold_tier_bucket).is_some()
+        || get("NANO_COLD_TIER_PROVIDER")
+            .is_some_and(|p| !p.eq_ignore_ascii_case("none"));
+
+    let (object_store_cfg, key_prefix) = if any_store_hint {
+        // Resolve the base store without forcing `NANO_COLD_TIER_PREFIX` so we can detect whether
+        // the URI itself embeds a deployment prefix and avoid double-prefixing (P1-4).
+        let base_cfg = ColdTierConfig::from_lookup(|key| {
+            let cli_override = match key {
+                "NANO_COLD_TIER_PROVIDER" => clean_opt(&args.cold_tier_provider),
+                "NANO_COLD_TIER_URI" => eff_uri.clone(),
+                "NANO_COLD_TIER_ENDPOINT" => clean_opt(&args.cold_tier_endpoint),
+                "NANO_COLD_TIER_BUCKET" => clean_opt(&args.cold_tier_bucket),
+                "NANO_COLD_TIER_PREFIX" => None,
+                "NANO_COLD_TIER_REGION" => clean_opt(&args.cold_tier_region),
+                "NANO_COLD_TIER_PATH_STYLE" => args.cold_tier_path_style.map(|b| b.to_string()),
+                _ => None,
+            };
+            if key == "NANO_COLD_TIER_PREFIX" {
+                None
+            } else {
+                cli_override.or_else(|| lookup(key))
+            }
+        })
+        .context("resolve object store configuration for backfill-prevalence")?;
+
+        if base_cfg.is_enabled() {
+            base_cfg
+                .validate()
+                .context("validate object store configuration for backfill-prevalence")?;
+            let uri_embedded_prefix = base_cfg.prefix.trim_matches('/').to_string();
+            let resolved_prefix = match eff_prefix {
+                Some(ref pfx) => {
+                    let trimmed = pfx.trim_matches('/');
+                    if uri_embedded_prefix.is_empty() {
+                        trimmed.to_string()
+                    } else if trimmed == uri_embedded_prefix {
+                        String::new()
+                    } else if let Some(rest) = trimmed
+                        .strip_prefix(&uri_embedded_prefix)
+                        .and_then(|s| s.strip_prefix('/'))
+                    {
+                        rest.trim_matches('/').to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                None => String::new(),
+            };
+            (Some(base_cfg), resolved_prefix)
+        } else {
+            (None, String::new())
+        }
+    } else {
+        (None, eff_prefix.unwrap_or_default())
+    };
+
+    Ok(ResolvedBackfillPrevalence {
+        out_dir,
+        window_days,
+        object_store_cfg,
+        key_prefix,
+        max_segments: args.max_segments,
+        dry_run: args.dry_run,
+    })
+}
+
+fn execute_backfill_prevalence(
+    resolved: &ResolvedBackfillPrevalence,
+) -> Result<PrevalenceBackfillReport> {
+    let object_store = match resolved.object_store_cfg.as_ref() {
+        Some(cfg) => cfg
+            .build_object_store()
+            .context("build object store for backfill-prevalence")?,
+        None => None,
+    };
+    run_prevalence_backfill(&PrevalenceBackfillConfig {
+        out_dir: resolved.out_dir.clone(),
+        window_days: resolved.window_days,
+        object_store,
+        key_prefix: resolved.key_prefix.clone(),
+        max_segments: resolved.max_segments,
+        max_entities: None,
+        dry_run: resolved.dry_run,
+        now_ms: None,
+    })
+}
+
 /// Wave 6B (R3-a3-15): subjects for `gdpr-erase` from a file, stdin or `NANO_GDPR_SUBJECTS`
 /// (newline-separated) so they need not appear on the command line. `--subject` still works
 /// (scripts keep running) but prints a warning: argv is visible to every local user through the
@@ -2147,47 +2492,73 @@ where
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
     };
-    let default_workers = if mem_mib <= 5_120 {
-        cpus.clamp(2, 4)
+    // Scale async workers dynamically from cgroup-detected CPUs while keeping per-worker stack
+    // and runtime memory bounded on tight-RAM containers (e.g. 2–4 GiB Cloudflare Containers or
+    // 4 GiB Single-VM hosts running on high-core-count nodes without a CPU quota).
+    // Above 5 GiB (e.g. 14–32 vCPU AKS/EKS/GKE pods), scale up to 32 workers bounded by ~2 workers
+    // per GiB so HTTP/TLS/body-read work is never artificially starved at 8 workers.
+    let mem_worker_cap = if mem_mib <= 5_120 {
+        4
     } else {
-        cpus.clamp(2, 8)
+        usize::try_from(mem_mib / 512).unwrap_or(32).clamp(8, 32)
     };
+    let default_workers = cpus.clamp(2, mem_worker_cap);
     let worker_threads = parse_pos("NANO_SPOOL_WORKER_THREADS")
         .or_else(|| parse_pos("NANO_OCSF_WORKER_THREADS"))
+        .or_else(|| parse_pos("NANO_WORKER_THREADS"))
         .or_else(|| parse_pos("TOKIO_WORKER_THREADS"))
         .map(|n| n.clamp(1, 64))
         .unwrap_or(default_workers);
 
-    let default_blocking = if mem_mib <= 5_120 { 32 } else { 64 };
+    // Keep blocking headroom >= `RuntimeResourceBudget::ingest_max_inflight_batches()`
+    // (`cpus * 4` clamped to `32..=96`) across every container shape so 32-batch ingest bursts
+    // never head-of-line block heartbeats, `/metrics`, or health checks on <= 2 GiB containers or
+    // skewed CPU/RAM pods (e.g. 20 vCPU / 8 GiB -> 80 in-flight batches). Tokio reaps idle
+    // blocking threads after `thread_keep_alive(10s)`, so idle RSS stays zero on small pods.
+    let min_blocking = cpus.saturating_mul(4).clamp(32, 96);
+    let default_blocking = if mem_mib <= 5_120 {
+        min_blocking
+    } else {
+        worker_threads
+            .max(cpus)
+            .saturating_mul(4)
+            .clamp(64, 128)
+    };
     let max_blocking_threads = parse_pos("NANO_SPOOL_MAX_BLOCKING_THREADS")
         .or_else(|| parse_pos("NANO_OCSF_MAX_BLOCKING_THREADS"))
+        .or_else(|| parse_pos("NANO_MAX_BLOCKING_THREADS"))
         .map(|n| n.clamp(4, 256))
         .unwrap_or(default_blocking);
 
     (worker_threads, max_blocking_threads)
 }
 
-fn build_bounded_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+fn build_bounded_tokio_runtime() -> std::io::Result<(tokio::runtime::Runtime, usize, usize)> {
     let cpus = nano_spool::sizing::effective_container_cpus();
     let mem_mib = nano_spool::sizing::effective_container_memory_mib();
     let (worker_threads, max_blocking_threads) =
         resolve_tokio_runtime_limits(|key| std::env::var(key).ok(), cpus, mem_mib);
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(worker_threads)
         .max_blocking_threads(max_blocking_threads)
         .thread_keep_alive(Duration::from_secs(10))
         .thread_stack_size(8 * 1024 * 1024)
         .thread_name("nano-spool-worker")
-        .build()
+        .build()?;
+    Ok((runtime, worker_threads, max_blocking_threads))
 }
 
 fn main() -> Result<()> {
+    // NAN-6314: a worker for submitted parser VRL. Before the allocator hooks and the runtime:
+    // nothing else may run in that process.
+    ocsf_forge::vrl_sandbox::run_worker_if_requested();
     nano_spool::install_rjem_allocator_hooks!();
-    build_bounded_tokio_runtime()?.block_on(async_main())
+    let (runtime, worker_threads, max_blocking_threads) = build_bounded_tokio_runtime()?;
+    runtime.block_on(async_main(worker_threads, max_blocking_threads))
 }
 
-async fn async_main() -> Result<()> {
+async fn async_main(worker_threads: usize, max_blocking_threads: usize) -> Result<()> {
     // Phase 1 Hybrid PQC TLS: install the aws-lc-rs provider (X25519MLKEM768 preferred
     // unless NANO_TLS_POST_QUANTUM=false) before any reqwest/sqlx TLS client is constructed.
     nano_spool::internal_tls::install_default_crypto_provider();
@@ -2205,6 +2576,11 @@ async fn async_main() -> Result<()> {
             .init();
     }
     nano_budget::RuntimeResourceBudget::detect().log_resolved("nano-spool");
+    tracing::info!(
+        worker_threads,
+        max_blocking_threads,
+        "nano-spool Tokio runtime initialized"
+    );
     let cli = Cli::parse();
 
     match cli.cmd {
@@ -2350,13 +2726,27 @@ async fn async_main() -> Result<()> {
                 catalog_url,
                 |k| std::env::var(k).ok(),
             )?;
-            let flush_secs =
-                resolve_env_u64(flush_secs, "NANO_OCSF_FLUSH_SECS", DEFAULT_FLUSH_SECS)?;
+            let runtime_budget = nano_budget::RuntimeResourceBudget::detect();
+            let flush_secs_setting = resolve_flush_secs_setting(
+                flush_secs,
+                std::env::var("NANO_OCSF_FLUSH_SECS").ok().as_deref(),
+            )?;
+            let flush_rows_setting = resolve_flush_rows_setting(
+                flush_rows,
+                std::env::var("NANO_OCSF_FLUSH_ROWS").ok().as_deref(),
+            )?;
+            let flush_secs = flush_secs_setting.value;
+            let flush_rows = flush_rows_setting.value;
+            let max_adaptive_flush_rows = runtime_budget.ingest_max_adaptive_flush_rows();
+            let hot_tail_max_adaptive_flush_secs =
+                runtime_budget.ingest_hot_tail_max_adaptive_flush_secs();
             let eff_l2_target_rows = configured_l2_target_rows();
-            let eff_l2_threshold = resolve_env_usize(
+            let eff_l2_threshold = resolve_l2_compact_threshold(
                 l2_compact_threshold,
-                "NANO_OCSF_L2_COMPACT_THRESHOLD",
-                DEFAULT_L2_COMPACT_THRESHOLD,
+                std::env::var("NANO_OCSF_L2_COMPACT_THRESHOLD")
+                    .ok()
+                    .as_deref(),
+                runtime_budget,
             )?;
             let mut eff_retention_days = resolve_env_u32(
                 retention_days,
@@ -2393,17 +2783,33 @@ async fn async_main() -> Result<()> {
                 "NANO_OCSF_MAX_OTEL_BYTES",
                 DEFAULT_MAX_OTEL_BYTES,
             )?;
-            let eff_max_wal_bytes = resolve_env_u64(
+            let wal_sizing_dir = if eff_role.is_distributed() {
+                let work_dir = out_dir.clone().unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!("nanostore-{eff_node_id}"))
+                });
+                Some(work_dir.join("ingest_wal"))
+            } else {
+                // Single-VM stores WAL under `<out_dir>/wal` so `.seg` files in `out_dir` are
+                // never credited as existing WAL bytes (Fable R2 P1-1).
+                out_dir.as_ref().map(|d| d.join("wal"))
+            };
+            let eff_max_wal_bytes = resolve_max_wal_bytes_for_dir(
                 max_wal_bytes,
-                "NANO_OCSF_MAX_WAL_BYTES",
-                DEFAULT_MAX_WAL_BYTES,
+                std::env::var("NANO_OCSF_MAX_WAL_BYTES").ok().as_deref(),
+                wal_sizing_dir.as_deref(),
             )?;
-            // R2 D5: refuse a WAL cap the WAL cannot work under; warn about a disabled cap or one
-            // larger than the free space on the data filesystem.
-            {
-                let fs = out_dir
+            // R2 D5 / Fable R2 P1-1: refuse an unusable WAL cap ONLY on roles that actually run a
+            // WAL (compactor and stateless search do not open a WAL); warn about a disabled cap or
+            // one larger than free space on the data filesystem.
+            if !matches!(eff_role, NodeRole::Compactor | NodeRole::Search) {
+                let fs = wal_sizing_dir
                     .as_deref()
-                    .and_then(nano_spool::storage::query_fs_stats);
+                    .and_then(nano_spool::storage::query_fs_stats)
+                    .or_else(|| {
+                        out_dir
+                            .as_deref()
+                            .and_then(nano_spool::storage::query_fs_stats)
+                    });
                 for w in nano_spool::storage::validate_wal_sizing(eff_max_wal_bytes, fs)? {
                     tracing::warn!("{w}");
                     eprintln!("warning: {w}");
@@ -2477,6 +2883,7 @@ async fn async_main() -> Result<()> {
             })
             .context("resolve cold-tier configuration")?;
 
+            let deployed_retention_days = eff_retention_days;
             // Load persisted UI retention policy sidecar (`<out_dir>/retention_policy.json`) on
             // boot so restarts preserve UI-configured hot + OTel retention TTLs while NEVER
             // overwriting an independently configured cold-tier retention policy (`Some(0)` =
@@ -2648,7 +3055,15 @@ async fn async_main() -> Result<()> {
                         );
 
                         let mut flusher_cfg =
-                            MultiVmFlusherConfig::new(&eff_node_id, &multivm_cfg.wal_dir);
+                            MultiVmFlusherConfig::new(&eff_node_id, &multivm_cfg.wal_dir)
+                                .with_adaptive_flush(
+                                    !flush_secs_setting.pinned,
+                                    !flush_rows_setting.pinned,
+                                    max_adaptive_flush_rows,
+                                )
+                                .with_hot_tail_max_adaptive_flush_secs(
+                                    hot_tail_max_adaptive_flush_secs,
+                                );
                         flusher_cfg.uri_base = uri_base.clone();
                         flusher_cfg.format = eff_seg_format;
                         flusher_cfg.wal_enabled = wal;
@@ -2760,7 +3175,9 @@ async fn async_main() -> Result<()> {
                         });
                         let bp_flusher = Arc::clone(&flusher);
                         let sink_backpressure_probe: nano_spool::ingest::server::SinkBackpressureProbe =
-                            Arc::new(move || bp_flusher.is_memory_backpressured());
+                            Arc::new(move || {
+                                bp_flusher.is_memory_backpressured() || bp_flusher.buffer_budget().is_full()
+                            });
                         let metrics_flusher = Arc::clone(&flusher);
                         // NEW-P1-10: `BootUpgradeableIngestServer`'s dispatch layer synchronizes
                         // its shared `rejected_connections` counter directly onto the standard
@@ -2825,10 +3242,13 @@ async fn async_main() -> Result<()> {
                         // / `NANO_INGEST_MAX_INFLIGHT_BYTES`) instead of hardcoded `cpus * 4` (`FP-2`).
                         let shared_inflight_limiter = {
                             let default_cfg = IngestServerConfig::default();
-                            Arc::new(IngestInflightLimiter::new(
-                                default_cfg.max_inflight_batches,
-                                default_cfg.max_inflight_bytes,
-                            ))
+                            Arc::new(
+                                IngestInflightLimiter::new(
+                                    default_cfg.max_inflight_batches,
+                                    default_cfg.max_inflight_bytes,
+                                )
+                                .with_sink_buffer(Arc::clone(flusher.buffer_budget())),
+                            )
                         };
                         let vector_native_metrics = Arc::new(VectorV2Metrics::new());
                         let syslog_handle: Option<SyslogListenerHandle> =
@@ -2922,6 +3342,46 @@ async fn async_main() -> Result<()> {
                         )
                         .with_disk_cache_dir(prevalence_disk_cache_dir);
                         let prevalence_sync_key = prevalence_sync_loop.object_key();
+                        let prevalence_reload_loop = prevalence_sync_loop.clone();
+                        let prevalence_reload_builder = Arc::clone(&prevalence_builder);
+                        let prevalence_reload_enricher = enricher.clone();
+                        let mv_prevalence_reload_handler: nano_spool::ingest::server::PrevalenceReloadHandler =
+                            Arc::new(move || {
+                                let reload_loop = prevalence_reload_loop.clone();
+                                let reload_builder = Arc::clone(&prevalence_reload_builder);
+                                let reload_enricher = prevalence_reload_enricher.clone();
+                                Box::pin(async move {
+                                    match reload_loop
+                                        .sync_once_into_builder(reload_builder, reload_enricher)
+                                        .await?
+                                    {
+                                        PrevalenceSyncOutcome::Updated {
+                                            etag,
+                                            sha256,
+                                            version,
+                                            entity_count,
+                                        } => Ok(serde_json::json!({
+                                            "reloaded": true,
+                                            "status": "updated",
+                                            "etag": etag,
+                                            "sha256": sha256,
+                                            "revision": version,
+                                            "total_entities": entity_count,
+                                        })),
+                                        PrevalenceSyncOutcome::Unchanged { etag } => {
+                                            Ok(serde_json::json!({
+                                                "reloaded": false,
+                                                "status": "unchanged",
+                                                "etag": etag,
+                                            }))
+                                        }
+                                        PrevalenceSyncOutcome::NotFound => Ok(serde_json::json!({
+                                            "reloaded": false,
+                                            "status": "not_found",
+                                        })),
+                                    }
+                                })
+                            });
                         let (prevalence_stop_tx, prevalence_stop_rx) =
                             tokio::sync::watch::channel(false);
                         let prevalence_sync_handle = prevalence_sync_loop.spawn_for_builder(
@@ -3017,6 +3477,7 @@ async fn async_main() -> Result<()> {
                             enrichment_reload_handler: feed_watcher
                                 .as_ref()
                                 .map(|w| w.reload_http_handler()),
+                            prevalence_reload_handler: Some(mv_prevalence_reload_handler),
                             behavior_ledger: behavior_ledger_handle.clone(),
                             disk_pressure: Some(Arc::clone(mv_handle.disk_pressure_status())),
                             fallible_sink: Some(Arc::clone(&fallible_sink_wrapped)),
@@ -3045,6 +3506,7 @@ async fn async_main() -> Result<()> {
                                 .map(|h| h.metrics_arc())
                                 .collect(),
                             rejected_connections: Some(handle.rejected_connections_arc()),
+                            hot_tail_ring: flusher.hot_tail_ring(),
                             ..IngestServerConfig::default()
                         };
                         ingest_hardening.apply_to(&mut server_cfg);
@@ -3263,8 +3725,7 @@ async fn async_main() -> Result<()> {
                         let upgrade_otel_store = server_cfg.otel_store.clone();
                         let full_router =
                             build_router_with_config(Arc::clone(&reg), None, server_cfg);
-                        handle.upgrade_to_ingest_router(full_router, upgrade_otel_store);
-                        let control_plane_sync_handle = pg_control_pool.clone().map(|pool| {
+                        let control_plane_syncer = pg_control_pool.clone().map(|pool| {
                             let advertise_url = nano_spool::ingest::control_plane_sync::resolve_ingest_advertise_url(
                                 &handle.base_url(),
                             );
@@ -3285,14 +3746,18 @@ async fn async_main() -> Result<()> {
                                     pipeline_control: Arc::clone(&shared_pipeline_control),
                                     vector_native_live: sync_vector_native_live,
                                     otel_store: sync_otel_store,
+                                    deployed_retention_days,
                                     flusher: Arc::clone(&flusher),
                                     control_plane_hydrated: Arc::clone(&control_plane_hydrated),
                                     draining: Arc::clone(&draining_flag),
                                     auto_parsers_dir: daemon_auto_dir.clone(),
                                 },
                             )
-                            .spawn()
                         });
+                        // After `new`, which stops the OTel expiry until the policy has been read;
+                        // the upgrade starts the OTel maintenance loop (NAN-6368).
+                        handle.upgrade_to_ingest_router(full_router, upgrade_otel_store);
+                        let control_plane_sync_handle = control_plane_syncer.map(|s| s.spawn());
                         // Control-plane syncer now owns the independent 10s heartbeat loop.
                         drop(boot_starting_hb_guard);
                         let forge_daemon_cfg = ForgeDaemonConfig::from_env();
@@ -3332,6 +3797,8 @@ async fn async_main() -> Result<()> {
                                     );
                                 }
                             }
+                            let comp_batch_caps = resolve_compactor_batch_caps_from_env()
+                                .context("validate compactor batch sizing env overrides")?;
                             let comp_cfg = build_embedded_compactor_gc_config(
                                 &eff_node_id,
                                 work_dir.join("compactor_scratch"),
@@ -3346,6 +3813,7 @@ async fn async_main() -> Result<()> {
                                 eff_orphan_min_age_secs,
                                 eff_prevalence_publish_secs,
                                 &eff_cold_tier,
+                                comp_batch_caps,
                             );
                             debug_assert_eq!(
                                 comp_cfg.prevalence_object_key, prevalence_sync_key,
@@ -3613,6 +4081,8 @@ async fn async_main() -> Result<()> {
                         return Ok(());
                     }
                     NodeRole::Compactor => {
+                        let comp_batch_caps = resolve_compactor_batch_caps_from_env()
+                            .context("validate compactor batch sizing env overrides")?;
                         let mut comp_cfg = build_compactor_gc_config(
                             &eff_node_id,
                             work_dir.join("compactor_scratch"),
@@ -3626,6 +4096,10 @@ async fn async_main() -> Result<()> {
                             eff_orphan_min_age_secs,
                             &eff_cold_tier,
                         );
+                        comp_cfg.max_batch_rows = comp_batch_caps.max_batch_rows;
+                        comp_cfg.max_batch_wire_bytes = comp_batch_caps.max_batch_wire_bytes;
+                        comp_cfg.max_batch_raw_wire_bytes =
+                            comp_batch_caps.max_batch_raw_wire_bytes;
                         comp_cfg.prevalence_object_key =
                             resolve_prevalence_snapshot_object_key(&multivm_cfg.key_prefix);
                         comp_cfg.prevalence_upload_interval_secs = eff_prevalence_publish_secs;
@@ -3805,6 +4279,10 @@ async fn async_main() -> Result<()> {
                     tenant_id: DEFAULT_TENANT_ID.to_string(),
                     flush_rows,
                     flush_secs,
+                    flush_secs_pinned: flush_secs_setting.pinned,
+                    flush_rows_pinned: flush_rows_setting.pinned,
+                    max_adaptive_flush_rows,
+                    hot_tail_max_adaptive_flush_secs,
                     wal_enabled: wal,
                     compact_threshold,
                     l2_compact_threshold: eff_l2_threshold,
@@ -3826,6 +4304,7 @@ async fn async_main() -> Result<()> {
                     prevalence_window_days: 30,
                     prevalence_publish_secs: None,
                     writer_threads: 4,
+                    hot_tail: nano_spool::storage::hot_tail::HotTailConfig::from_env(),
                 };
                 let (fallible_sink, live_handle) =
                     LiveIngestPipeline::start_fallible(cfg, enricher.clone(), enrichment_grant)?;
@@ -4060,6 +4539,23 @@ async fn async_main() -> Result<()> {
                         })
                         .map(Arc::new)
                 });
+            let single_prevalence_reload_handler: Option<
+                nano_spool::ingest::server::PrevalenceReloadHandler,
+            > = pipeline_handle.as_ref().map(|ph| {
+                let reload_h = ph.prevalence_reload_handle();
+                let handler: nano_spool::ingest::server::PrevalenceReloadHandler =
+                    Arc::new(move || {
+                        let rh = reload_h.clone();
+                        Box::pin(async move {
+                            let rep = tokio::task::spawn_blocking(move || rh.reload_from_disk())
+                                .await
+                                .context("join Single-VM prevalence reload task")??;
+                            Ok(serde_json::to_value(&rep)
+                                .unwrap_or_else(|_| serde_json::json!({ "reloaded": rep.reloaded })))
+                        })
+                    });
+                handler
+            });
             let mut server_cfg = IngestServerConfig {
                 shard_id: 0,
                 enricher: enricher.clone(),
@@ -4067,6 +4563,7 @@ async fn async_main() -> Result<()> {
                 enrichment_reload_handler: feed_watcher
                     .as_ref()
                     .map(|w| w.reload_http_handler()),
+                prevalence_reload_handler: single_prevalence_reload_handler,
                 behavior_ledger: behavior_ledger_handle,
                 disk_pressure: disk_pressure_opt.clone(),
                 fallible_sink: fallible_sink_opt.clone(),
@@ -4091,6 +4588,9 @@ async fn async_main() -> Result<()> {
                     .chain(syslog_tls_handle.iter())
                     .map(|h| h.metrics_arc())
                     .collect(),
+                hot_tail_ring: pipeline_handle
+                    .as_ref()
+                    .and_then(|ph| ph.hot_tail_ring()),
                 ..IngestServerConfig::default()
             };
             ingest_hardening.apply_to(&mut server_cfg);
@@ -4488,8 +4988,25 @@ async fn async_main() -> Result<()> {
                 }
             }
             if let Some(ref dir) = out_dir {
+                let flush_rows_mode = if flush_rows_setting.pinned {
+                    format!("{flush_rows} (pinned)")
+                } else {
+                    format!("auto (start={flush_rows}, max={max_adaptive_flush_rows})")
+                };
+                let ht_cfg_banner = nano_spool::storage::hot_tail::HotTailConfig::from_env();
+                let flush_secs_mode = if flush_secs_setting.pinned {
+                    format!("{flush_secs}s (pinned)")
+                } else if ht_cfg_banner.enabled {
+                    let ht_max = nano_spool::storage::adaptive_flush::resolve_hot_tail_max_flush_secs(
+                        hot_tail_max_adaptive_flush_secs,
+                        ht_cfg_banner.grace_secs,
+                    );
+                    format!("auto (hot_tail=on, max={ht_max}s)")
+                } else {
+                    format!("auto (start={flush_secs}s)")
+                };
                 println!(
-                    "  Live persistence active: out_dir={} | flush_rows={flush_rows} | flush_secs={flush_secs}s | wal={wal} | compact_threshold={compact_threshold} | l2_compact_threshold={eff_l2_threshold} | retention_days={eff_retention_days} | gc_grace_secs={eff_gc_grace_secs}s | orphan_min_age_secs={eff_orphan_min_age_secs}s | max_data_bytes={eff_max_data_bytes} | max_wal_bytes={eff_max_wal_bytes}",
+                    "  Live persistence active: out_dir={} | flush_rows={flush_rows_mode} | flush_secs={flush_secs_mode} | wal={wal} | compact_threshold={compact_threshold} | l2_compact_threshold={eff_l2_threshold} | retention_days={eff_retention_days} | gc_grace_secs={eff_gc_grace_secs}s | orphan_min_age_secs={eff_orphan_min_age_secs}s | max_data_bytes={eff_max_data_bytes} | max_wal_bytes={eff_max_wal_bytes}",
                     dir.display()
                 );
                 if eff_cold_tier.is_enabled() {
@@ -5088,6 +5605,56 @@ async fn async_main() -> Result<()> {
                 report.errors.len()
             );
         }
+        Cmd::BackfillPrevalence {
+            out_dir,
+            window_days,
+            object_store_url,
+            key_prefix,
+            max_segments,
+            dry_run,
+            cold_tier_provider,
+            cold_tier_endpoint,
+            cold_tier_bucket,
+            cold_tier_region,
+            cold_tier_path_style,
+        } => {
+            let args = BackfillPrevalenceCliArgs {
+                out_dir,
+                window_days,
+                object_store_url,
+                key_prefix,
+                max_segments,
+                dry_run,
+                cold_tier_provider,
+                cold_tier_endpoint,
+                cold_tier_bucket,
+                cold_tier_region,
+                cold_tier_path_style,
+            };
+            let resolved =
+                resolve_backfill_prevalence_from_lookup(&args, |k| std::env::var(k).ok())?;
+            let report = tokio::task::spawn_blocking(move || execute_backfill_prevalence(&resolved))
+                .await
+                .context("join backfill-prevalence worker task")??;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            eprintln!(
+                "Prevalence backfill complete (dry_run={}, window_days={}, elapsed={} ms): segments_scanned={} | records_scanned={} | artifacts_merged={} | snapshot_path={} | object_store_key={} | warnings={}",
+                report.dry_run,
+                report.window_days,
+                report.elapsed_ms,
+                report.segments_scanned,
+                report.records_scanned,
+                report.artifacts_merged,
+                report.snapshot_path.as_deref().unwrap_or("none"),
+                report.object_store_key.as_deref().unwrap_or("none"),
+                report.warnings.len()
+            );
+            if report.live_node_lock_detected {
+                eprintln!(
+                    "Note: live nano-spool serve owns manifest.lock; skipped local out-dir writes and published to object store only. Trigger POST /internal/prevalence/reload with NANO_INTERNAL_CONTROL_TOKEN or wait for PrevalenceSyncLoop."
+                );
+            }
+        }
         Cmd::Gates {
             rows,
             gate,
@@ -5326,20 +5893,7 @@ fn execute_cli_reparse(
                 continue;
             }
 
-            let raw_text = orig
-                .payload
-                .get("raw_data")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    orig.payload
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| serde_json::to_string(&orig.payload).unwrap_or_default());
+            let raw_text = nano_spool::types::reparse_raw_text(&orig).unwrap_or_default();
 
             if raw_text.is_empty() {
                 report.rows_unchanged = report.rows_unchanged.saturating_add(1);
@@ -6126,6 +6680,183 @@ mod tests {
         assert_eq!(live_rep.seg_rebuilt, 1);
         assert_eq!(live_rep.already_present, 0);
         assert!(live_rep.errors.is_empty(), "errors: {:?}", live_rep.errors);
+    }
+
+    #[test]
+    fn nan_6429_backfill_prevalence_cli_parsing_env_resolution_and_execution() {
+        // 1. Direct CLI parsing with explicit flags & aliases.
+        let cli = Cli::try_parse_from([
+            "nano-spool",
+            "backfill-prevalence",
+            "--out-dir",
+            "/tmp/nano-data",
+            "--window-days",
+            "120",
+            "--object-store-url",
+            "file:///tmp/bucket",
+            "--key-prefix",
+            "prod",
+            "--max-segments",
+            "5",
+            "--dry-run",
+        ])
+        .expect("parse backfill-prevalence subcommand");
+        match cli.cmd {
+            Cmd::BackfillPrevalence {
+                out_dir,
+                window_days,
+                object_store_url,
+                key_prefix,
+                max_segments,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(out_dir, Some(PathBuf::from("/tmp/nano-data")));
+                assert_eq!(window_days, 120);
+                assert_eq!(object_store_url.as_deref(), Some("file:///tmp/bucket"));
+                assert_eq!(key_prefix.as_deref(), Some("prod"));
+                assert_eq!(max_segments, Some(5));
+                assert!(dry_run);
+            }
+            _ => panic!("expected Cmd::BackfillPrevalence"),
+        }
+
+        // 2. Missing --out-dir and NANO_OCSF_DATA_DIR fails closed.
+        let empty_env: BTreeMap<&str, String> = BTreeMap::new();
+        assert!(resolve_backfill_prevalence_from_lookup(
+            &BackfillPrevalenceCliArgs::default(),
+            |k| empty_env.get(k).cloned()
+        )
+        .is_err());
+
+        // 3. `--max-segments 0` and `--window-days 0` both fail closed.
+        let bad_cap = BackfillPrevalenceCliArgs {
+            out_dir: Some(PathBuf::from("/tmp/nano-data")),
+            window_days: 30,
+            max_segments: Some(0),
+            ..BackfillPrevalenceCliArgs::default()
+        };
+        assert!(resolve_backfill_prevalence_from_lookup(&bad_cap, |_| None).is_err());
+
+        let bad_window = BackfillPrevalenceCliArgs {
+            out_dir: Some(PathBuf::from("/tmp/nano-data")),
+            window_days: 0,
+            ..BackfillPrevalenceCliArgs::default()
+        };
+        assert!(resolve_backfill_prevalence_from_lookup(&bad_window, |_| None).is_err());
+
+        // 3b. Overlapping URI + `--key-prefix` MUST NEVER double-prefix (`s3://bucket/prod` + `prod/sub` -> `sub`, `+ prod` -> ``)!
+        let s3_env: BTreeMap<&str, String> = BTreeMap::from([
+            ("AWS_ACCESS_KEY_ID", "test-ak".to_string()),
+            ("AWS_SECRET_ACCESS_KEY", "test-sk".to_string()),
+        ]);
+        let overlap_sub = resolve_backfill_prevalence_from_lookup(
+            &BackfillPrevalenceCliArgs {
+                out_dir: Some(PathBuf::from("/tmp/nano-data")),
+                window_days: 30,
+                object_store_url: Some("s3://my-bucket/prod".to_string()),
+                key_prefix: Some("prod/sub".to_string()),
+                ..BackfillPrevalenceCliArgs::default()
+            },
+            |k| s3_env.get(k).cloned(),
+        )
+        .expect("resolve overlapping s3 prefix");
+        assert_eq!(
+            overlap_sub.object_store_cfg.as_ref().unwrap().prefix,
+            "prod"
+        );
+        assert_eq!(overlap_sub.key_prefix, "sub");
+
+        let overlap_exact = resolve_backfill_prevalence_from_lookup(
+            &BackfillPrevalenceCliArgs {
+                out_dir: Some(PathBuf::from("/tmp/nano-data")),
+                window_days: 30,
+                object_store_url: Some("s3://my-bucket/prod".to_string()),
+                key_prefix: Some("prod".to_string()),
+                ..BackfillPrevalenceCliArgs::default()
+            },
+            |k| s3_env.get(k).cloned(),
+        )
+        .expect("resolve identical s3 prefix");
+        assert_eq!(
+            overlap_exact.object_store_cfg.as_ref().unwrap().prefix,
+            "prod"
+        );
+        assert_eq!(overlap_exact.key_prefix, "");
+
+        // 4. Env fallback chain (`NANO_OCSF_DATA_DIR`, `NANO_OBJECT_STORE_URL`, `NANO_OBJECT_STORE_KEY_PREFIX`)
+        //    and clamping `--window-days` to `1..=90`, plus zero double-prefixing when URL embeds prefix.
+        let local_tmp = tempfile::tempdir().unwrap();
+        let remote_tmp = tempfile::tempdir().unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts = now_ms - 2 * 86_400_000;
+        let rec = OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(ts, 4003, 1, 99),
+            event_time_ms: ts,
+            ingest_time_ms: ts + 10,
+            class_uid: 4003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 10,
+            source_type: "dns".to_string(),
+            payload: serde_json::json!({
+                "class_uid": 4003,
+                "device": { "hostname": "cli-backfill-host" },
+                "query": { "hostname": "api.cli-backfill.co.uk" }
+            }),
+            wire_bytes: 160,
+            matched_rule_ids: Vec::new(),
+        };
+        write_segment_atomic_with_sidecar(
+            &local_tmp.path().join("hist.nseg"),
+            vec![rec],
+            WriterConfig {
+                segment_id: "seg-cli-backfill-1".into(),
+                tenant_id: "default".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+
+        let env_map: BTreeMap<&str, String> = BTreeMap::from([
+            (
+                "NANO_OCSF_DATA_DIR",
+                local_tmp.path().to_string_lossy().into_owned(),
+            ),
+            (
+                "NANO_OBJECT_STORE_URL",
+                format!("file://{}", remote_tmp.path().display()),
+            ),
+            ("NANO_OBJECT_STORE_KEY_PREFIX", "prod".to_string()),
+        ]);
+        let args = BackfillPrevalenceCliArgs {
+            window_days: 365, // clamped to MAX_BACKFILL_WINDOW_DAYS (90)
+            dry_run: false,
+            ..BackfillPrevalenceCliArgs::default()
+        };
+        let resolved =
+            resolve_backfill_prevalence_from_lookup(&args, |k| env_map.get(k).cloned()).unwrap();
+        assert_eq!(resolved.out_dir, local_tmp.path());
+        assert_eq!(resolved.window_days, MAX_BACKFILL_WINDOW_DAYS);
+        assert_eq!(resolved.key_prefix, "prod");
+        assert!(resolved.object_store_cfg.is_some());
+
+        let rep = execute_backfill_prevalence(&resolved).expect("execute backfill-prevalence");
+        assert_eq!(rep.segments_scanned, 1);
+        assert_eq!(rep.records_scanned, 1);
+        assert!(local_tmp.path().join("prevalence.snap").is_file());
+        assert!(local_tmp.path().join("prevalence.snap.state").is_file());
+        assert_eq!(
+            rep.object_store_key.as_deref(),
+            Some("prod/prevalence/prevalence.snap")
+        );
+        assert!(remote_tmp
+            .path()
+            .join("prod/prevalence/prevalence.snap")
+            .is_file());
+        assert!(remote_tmp
+            .path()
+            .join("prod/prevalence/prevalence.snap.state")
+            .is_file());
     }
 
     #[test]
@@ -7037,6 +7768,12 @@ mod tests {
         let cold_cfg = ColdTierConfig::disabled();
         let store: Arc<dyn nano_spool::storage::ObjectStore> =
             Arc::new(InMemoryObjectStore::new());
+        const MIB: u64 = 1024 * 1024;
+        let oversized_caps = nano_spool::storage::ResolvedCompactorBatchCaps {
+            max_batch_rows: 1_000_000,
+            max_batch_wire_bytes: 112 * MIB,
+            max_batch_raw_wire_bytes: 448 * MIB,
+        };
         for prefix in ["", "enclave-a"] {
             let cfg = build_embedded_compactor_gc_config(
                 "enclave-cf-0",
@@ -7052,11 +7789,27 @@ mod tests {
                 3600,
                 60,
                 &cold_cfg,
+                oversized_caps,
             );
             assert_eq!(cfg.compaction_workers, 1);
             assert!(!cfg.sharded_workers_enabled);
             assert!(cfg.compaction_cycle_budget_secs > 0 && cfg.compaction_cycle_budget_secs <= 15);
             assert!(cfg.max_chunks_per_cycle > 0 && cfg.max_chunks_per_cycle <= 8);
+            assert_eq!(cfg.max_batch_rows, 1_000_000);
+            assert_eq!(
+                cfg.max_batch_raw_wire_bytes,
+                128 * MIB,
+                "oversized 448 MiB raw cap must clamp to 128 MiB for embedded compactor (NAN-6266)"
+            );
+            assert_eq!(
+                cfg.max_batch_wire_bytes,
+                32 * MIB,
+                "oversized 112 MiB wire cap must clamp to 32 MiB for embedded compactor (NAN-6266)"
+            );
+            let ast_ov = cfg
+                .max_ast_heap_bytes_override
+                .expect("embedded compactor must bound AST heap override (NAN-6266)");
+            assert!(ast_ov >= 64 * MIB && ast_ov <= 1024 * MIB);
             assert_eq!(cfg.min_segments_to_compact, 1);
             assert_eq!(cfg.prevalence_upload_interval_secs, 60);
 
@@ -7076,5 +7829,328 @@ mod tests {
                 "embedded compactor and EntityDirectorySyncLoop must target the exact same object key for prefix={prefix:?}"
             );
         }
+
+        // Unlimited (0) batch caps also clamp to conservative embedded bounds (128 MiB raw / 32 MiB
+        // wire), while smaller explicit caps (< 128 MiB / < 32 MiB) are preserved verbatim.
+        let unlimited_cfg = build_embedded_compactor_gc_config(
+            "enclave-cf-0",
+            PathBuf::from("/tmp/phase0-embedded-scratch"),
+            "r2://bucket/enclaves/e1".to_string(),
+            "",
+            1,
+            100_000,
+            SegmentFormat::Seg,
+            365,
+            None,
+            30,
+            3600,
+            60,
+            &cold_cfg,
+            nano_spool::storage::ResolvedCompactorBatchCaps {
+                max_batch_rows: 500_000,
+                max_batch_wire_bytes: 0,
+                max_batch_raw_wire_bytes: 0,
+            },
+        );
+        assert_eq!(unlimited_cfg.max_batch_rows, 500_000);
+        assert_eq!(unlimited_cfg.max_batch_raw_wire_bytes, 128 * MIB);
+        assert_eq!(unlimited_cfg.max_batch_wire_bytes, 32 * MIB);
+
+        let smaller_cfg = build_embedded_compactor_gc_config(
+            "enclave-cf-0",
+            PathBuf::from("/tmp/phase0-embedded-scratch"),
+            "r2://bucket/enclaves/e1".to_string(),
+            "",
+            1,
+            100_000,
+            SegmentFormat::Seg,
+            365,
+            None,
+            30,
+            3600,
+            60,
+            &cold_cfg,
+            nano_spool::storage::ResolvedCompactorBatchCaps {
+                max_batch_rows: 250_000,
+                max_batch_wire_bytes: 16 * MIB,
+                max_batch_raw_wire_bytes: 64 * MIB,
+            },
+        );
+        assert_eq!(smaller_cfg.max_batch_rows, 250_000);
+        assert_eq!(smaller_cfg.max_batch_raw_wire_bytes, 64 * MIB);
+        assert_eq!(smaller_cfg.max_batch_wire_bytes, 16 * MIB);
+    }
+
+    #[test]
+    fn nan_6211_cli_and_env_flush_and_l2_threshold_auto_vs_pinned_overrides() {
+        use nano_budget::{RuntimeResourceBudget, GIB};
+
+        // 1. CLI defaults leave both `--flush-secs` and `--flush-rows` as `None` (adaptive enabled).
+        let cli_auto = Cli::try_parse_from(["nano-spool", "serve"]).unwrap();
+        match cli_auto.cmd {
+            Cmd::Serve {
+                flush_rows,
+                flush_secs,
+                l2_compact_threshold,
+                ..
+            } => {
+                assert_eq!(flush_rows, None);
+                assert_eq!(flush_secs, None);
+                assert_eq!(l2_compact_threshold, None);
+            }
+            _ => panic!("expected Cmd::Serve"),
+        }
+
+        // Explicit CLI flags parse as `Some(...)` and pin independently.
+        let cli_pinned = Cli::try_parse_from([
+            "nano-spool",
+            "serve",
+            "--flush-secs",
+            "8",
+            "--flush-rows",
+            "32768",
+            "--l2-compact-threshold",
+            "6",
+        ])
+        .unwrap();
+        match cli_pinned.cmd {
+            Cmd::Serve {
+                flush_rows,
+                flush_secs,
+                l2_compact_threshold,
+                ..
+            } => {
+                assert_eq!(flush_secs, Some(8));
+                assert_eq!(flush_rows, Some(32_768));
+                assert_eq!(l2_compact_threshold, Some(6));
+            }
+            _ => panic!("expected Cmd::Serve"),
+        }
+
+        // 2. `resolve_flush_secs_setting`: unset / "auto" -> unpinned (5s); numeric / CLI -> pinned.
+        for auto_env in [None, Some(""), Some("auto"), Some(" AUTO ")] {
+            assert_eq!(
+                resolve_flush_secs_setting(None, auto_env).unwrap(),
+                ResolvedFlushSetting {
+                    value: DEFAULT_FLUSH_SECS,
+                    pinned: false,
+                }
+            );
+            assert_eq!(
+                resolve_flush_rows_setting(None, auto_env).unwrap(),
+                ResolvedFlushSetting {
+                    value: DEFAULT_FLUSH_ROWS,
+                    pinned: false,
+                }
+            );
+        }
+
+        assert_eq!(
+            resolve_flush_secs_setting(None, Some("12")).unwrap(),
+            ResolvedFlushSetting {
+                value: 12,
+                pinned: true,
+            }
+        );
+        assert_eq!(
+            resolve_flush_secs_setting(None, Some("0")).unwrap(),
+            ResolvedFlushSetting {
+                value: 0,
+                pinned: true,
+            }
+        );
+        // CLI overrides env even when env is "auto" or another number.
+        assert_eq!(
+            resolve_flush_secs_setting(Some(8), Some("auto")).unwrap(),
+            ResolvedFlushSetting {
+                value: 8,
+                pinned: true,
+            }
+        );
+        assert_eq!(
+            resolve_flush_rows_setting(None, Some("100000")).unwrap(),
+            ResolvedFlushSetting {
+                value: 100_000,
+                pinned: true,
+            }
+        );
+        assert_eq!(
+            resolve_flush_rows_setting(Some(20_000), Some("auto")).unwrap(),
+            ResolvedFlushSetting {
+                value: 20_000,
+                pinned: true,
+            }
+        );
+        assert!(resolve_flush_secs_setting(None, Some("not-a-number")).is_err());
+        assert!(resolve_flush_rows_setting(None, Some("not-a-number")).is_err());
+
+        // 3. `resolve_l2_compact_threshold`: unset / "auto" delegates to budget (4 @ <=8 GiB, 8 @ >8 GiB).
+        let b4 = RuntimeResourceBudget::for_testing(4 * GIB, 4);
+        let b8 = RuntimeResourceBudget::for_testing(8 * GIB, 8);
+        let b16 = RuntimeResourceBudget::for_testing(16 * GIB, 8);
+        let b32 = RuntimeResourceBudget::for_testing(32 * GIB, 16);
+        for auto_env in [None, Some(""), Some("auto"), Some("AUTO")] {
+            assert_eq!(resolve_l2_compact_threshold(None, auto_env, &b4).unwrap(), 4);
+            assert_eq!(resolve_l2_compact_threshold(None, auto_env, &b8).unwrap(), 4);
+            assert_eq!(resolve_l2_compact_threshold(None, auto_env, &b16).unwrap(), 8);
+            assert_eq!(resolve_l2_compact_threshold(None, auto_env, &b32).unwrap(), 8);
+        }
+        // Explicit CLI / numeric env / "0" stay pinned verbatim.
+        assert_eq!(resolve_l2_compact_threshold(Some(6), Some("auto"), &b32).unwrap(), 6);
+        assert_eq!(resolve_l2_compact_threshold(None, Some("5"), &b32).unwrap(), 5);
+        assert_eq!(resolve_l2_compact_threshold(None, Some("0"), &b32).unwrap(), 0);
+        assert!(resolve_l2_compact_threshold(None, Some("bogus"), &b32).is_err());
+    }
+
+    #[test]
+    fn nan_6232_tokio_runtime_limits_scale_dynamically_with_cpus_and_ram() {
+        use nano_budget::{RuntimeResourceBudget, MIB};
+        let no_env = |_: &str| None;
+
+        // 1. Tiny Cloudflare Containers / edge (512 MiB..2 GiB): bounded workers, >= 32 blocking
+        //    so 32-batch ingest floor never head-of-line blocks heartbeats or `/metrics`.
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 1, 512), (2, 32));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 1, 2_048), (2, 32));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 2, 2_048), (2, 32));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 8, 2_048), (4, 32));
+
+        // 2. 4 GiB Single-VM / OOM gauntlet: <= 4 workers, >= ingest_max_inflight_batches blocking.
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 2, 4_096), (2, 32));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 4, 4_096), (4, 32));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 16, 4_096), (4, 64));
+
+        // 3. 8–16 GiB pods (incl. skewed high-CPU/low-RAM 20 vCPU / 8 GiB pod!).
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 4, 8_192), (4, 64));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 8, 8_192), (8, 64));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 14, 8_192), (14, 64));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 20, 8_192), (16, 80));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 14, 16_384), (14, 64));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 16, 16_384), (16, 64));
+
+        // 4. High-core AKS/EKS/GKE nodes (28–64 vCPU / 32–128 GiB): scales cleanly up to 32/128.
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 28, 32_768), (28, 112));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 32, 65_536), (32, 128));
+        assert_eq!(resolve_tokio_runtime_limits(no_env, 64, 131_072), (32, 128));
+
+        // 5. Matrix invariant (Fable P1): across EVERY container shape (256 MiB..256 GiB, 1..64
+        //    vCPU), `max_blocking_threads >= RuntimeResourceBudget::ingest_max_inflight_batches()`.
+        for mem_mib in [256u64, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 262_144] {
+            for cpus in [1usize, 2, 4, 8, 14, 16, 20, 28, 32, 64] {
+                let (_, blocking) = resolve_tokio_runtime_limits(no_env, cpus, mem_mib);
+                let inflight = RuntimeResourceBudget::for_testing(mem_mib * MIB, cpus)
+                    .ingest_max_inflight_batches();
+                assert!(
+                    blocking >= inflight,
+                    "({mem_mib} MiB, {cpus} vCPU): max_blocking_threads ({blocking}) < ingest_max_inflight_batches ({inflight})"
+                );
+            }
+        }
+
+        // 6. Explicit env overrides & precedence:
+        //    workers:  NANO_SPOOL > NANO_OCSF > NANO > TOKIO
+        //    blocking: NANO_SPOOL > NANO_OCSF > NANO
+        assert_eq!(
+            resolve_tokio_runtime_limits(
+                |k| match k {
+                    "NANO_WORKER_THREADS" => Some("12".to_string()),
+                    "TOKIO_WORKER_THREADS" => Some("6".to_string()),
+                    "NANO_MAX_BLOCKING_THREADS" => Some("72".to_string()),
+                    _ => None,
+                },
+                4,
+                16_384
+            ),
+            (12, 72)
+        );
+        assert_eq!(
+            resolve_tokio_runtime_limits(
+                |k| (k == "TOKIO_WORKER_THREADS").then(|| "20".to_string()),
+                4,
+                32_768
+            ),
+            (20, 80)
+        );
+        assert_eq!(
+            resolve_tokio_runtime_limits(
+                |k| match k {
+                    "NANO_SPOOL_WORKER_THREADS" => Some("auto".to_string()),
+                    "NANO_OCSF_WORKER_THREADS" => Some("0".to_string()),
+                    "TOKIO_WORKER_THREADS" => Some("10".to_string()),
+                    "NANO_SPOOL_MAX_BLOCKING_THREADS" => Some("96".to_string()),
+                    "NANO_MAX_BLOCKING_THREADS" => Some("48".to_string()),
+                    _ => None,
+                },
+                4,
+                16_384
+            ),
+            (10, 96)
+        );
+        // Clamp bounds on explicit overrides.
+        assert_eq!(
+            resolve_tokio_runtime_limits(
+                |k| match k {
+                    "NANO_SPOOL_WORKER_THREADS" => Some("999".to_string()),
+                    "NANO_SPOOL_MAX_BLOCKING_THREADS" => Some("1".to_string()),
+                    _ => None,
+                },
+                4,
+                16_384
+            ),
+            (64, 4)
+        );
+    }
+
+    #[test]
+    fn nan_6247_fable_p2_3_cli_max_wal_bytes_auto_resolves_from_wal_dir_and_preserves_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_wal_dir = dir.path().join("ingest_wal");
+        let existing_wal = nano_budget::dir_usage_bytes(&nested_wal_dir);
+        let expected_auto = nano_budget::disk_budget(&nested_wal_dir)
+            .map(|d| nano_spool::storage::auto_wal_cap_bytes_for_budget(d, existing_wal))
+            .unwrap_or(DEFAULT_MAX_WAL_BYTES);
+
+        // Unset / empty / "auto" resolve dynamically from WAL filesystem capacity (NOT hardcoded 2 GiB
+        // when the volume is larger!), floored at MIN_WAL_CAP_BYTES, including nonexistent child dirs.
+        for auto_env in [None, Some(""), Some("  "), Some("auto"), Some(" AUTO ")] {
+            let resolved =
+                resolve_max_wal_bytes_for_dir(None, auto_env, Some(&nested_wal_dir)).unwrap();
+            assert_eq!(resolved, expected_auto);
+            assert!(resolved >= nano_spool::storage::MIN_WAL_CAP_BYTES);
+            assert!(nano_spool::storage::validate_wal_sizing(resolved, None).is_ok());
+        }
+
+        // Fallback to DEFAULT_MAX_WAL_BYTES when wal_dir is None.
+        assert_eq!(
+            resolve_max_wal_bytes_for_dir(None, Some("auto"), None).unwrap(),
+            DEFAULT_MAX_WAL_BYTES
+        );
+
+        // Explicit CLI flags (including 0) always win over env & auto.
+        assert_eq!(
+            resolve_max_wal_bytes_for_dir(Some(0), Some("auto"), Some(&nested_wal_dir)).unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_max_wal_bytes_for_dir(Some(8_000_000_000), Some("16GiB"), Some(&nested_wal_dir))
+                .unwrap(),
+            8_000_000_000
+        );
+
+        // Explicit env overrides (0, raw bytes, human memory strings) are preserved verbatim.
+        assert_eq!(
+            resolve_max_wal_bytes_for_dir(None, Some("0"), Some(&nested_wal_dir)).unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_max_wal_bytes_for_dir(None, Some("34359738368"), Some(&nested_wal_dir)).unwrap(),
+            34_359_738_368
+        );
+        assert_eq!(
+            resolve_max_wal_bytes_for_dir(None, Some("32GiB"), Some(&nested_wal_dir)).unwrap(),
+            32 * 1024 * 1024 * 1024
+        );
+
+        // Malformed env value fails closed.
+        assert!(resolve_max_wal_bytes_for_dir(None, Some("not-a-size"), Some(&nested_wal_dir)).is_err());
     }
 }

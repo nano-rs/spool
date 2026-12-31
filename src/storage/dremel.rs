@@ -23,9 +23,70 @@ use crate::storage::{
 use crate::types::OcsfRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
+
+/// Fast per-map seeded `xxh3_64` hasher for temporary stripe/segment path-counting and column
+/// dictionary maps/sets (eliminates SipHash overhead while staying HashDoS-resistant via a
+/// per-map random seed).
+#[derive(Clone, Copy)]
+pub(crate) struct Xxh3BuildHasher(u64);
+
+impl Xxh3BuildHasher {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        use std::hash::BuildHasher;
+        Self(std::collections::hash_map::RandomState::new().hash_one(0u64))
+    }
+}
+
+pub(crate) struct Xxh3Hasher(u64);
+
+impl std::hash::BuildHasher for Xxh3BuildHasher {
+    type Hasher = Xxh3Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        Xxh3Hasher(self.0)
+    }
+}
+
+impl std::hash::Hasher for Xxh3Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = xxhash_rust::xxh3::xxh3_64_with_seed(bytes, self.0);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, Xxh3BuildHasher>;
+type FastHashSet<K> = HashSet<K, Xxh3BuildHasher>;
+
+/// Explicit caller decision for the segment-wide `MAX_PROMOTED_NON_UNMAPPED_COLS` (`512`) cap.
+///
+/// Separating `Compute` from `All` eliminates the double full-tree scan where `BatchPlan::new`
+/// returned `None` (`<= 512` distinct paths) and `encode_stripe` treated `None` as "uncomputed"
+/// and re-scanned every stripe a second time.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PromotedNonUnmapped<'a> {
+    /// Caller has not scanned the records; compute the per-stripe promotion set locally.
+    Compute,
+    /// Caller already proved `<= MAX_PROMOTED_NON_UNMAPPED_COLS` distinct non-`unmapped` paths
+    /// across all records — promote all non-`unmapped` paths without re-scanning.
+    All,
+    /// Caller computed the exact segment-wide top-`MAX_PROMOTED_NON_UNMAPPED_COLS` subset.
+    Subset(&'a HashSet<String>),
+}
 
 /// Canonical column name for unshredded `< 1%` dynamic `unmapped.*` key-value pairs.
 pub const UNMAPPED_TAIL_COLUMN: &str = "unmapped_tail";
@@ -290,7 +351,7 @@ pub(crate) fn string_with_jtype_to_json(s: &str, tag: u8) -> Option<Value> {
             .map(Value::Number)
             .or_else(|| Some(Value::String(s.to_string()))),
         JTYPE_BOOL => Some(Value::Bool(s == "true")),
-        JTYPE_JSON => serde_json::from_str::<Value>(s)
+        JTYPE_JSON => crate::storage::json_depth::from_stored_str::<Value>(s)
             .ok()
             .or_else(|| Some(Value::String(s.to_string()))),
         _ => Some(Value::String(s.to_string())),
@@ -938,7 +999,58 @@ impl StripeBatch {
 
 /// Maximum supported array-of-structs nesting depth (`[]` segments) in `.seg` Dremel stripes.
 /// Caps recursion in `ArrayStructStripe::reconstruct_level` and `reader::attach_nested_array`.
-pub const MAX_ARRAY_NESTING_DEPTH: usize = 16;
+///
+/// This is the READ limit. The encoder writes at most [`MAX_ENCODED_ARRAY_DEPTH`] levels, but
+/// v2.7.6 wrote as many levels as the JSON had (63 fit in its recursion limit), and those segments
+/// must stay readable (f033).
+pub const MAX_ARRAY_NESTING_DEPTH: usize = 64;
+
+/// Deepest array nesting that gets its own columns. v2.7.6 rejects a segment with more levels.
+const MAX_ENCODED_ARRAY_DEPTH: usize = 16;
+/// Longest column path. Longer paths would be repeated in the footer for every stripe.
+const MAX_COLUMN_PATH_BYTES: usize = 1024;
+/// Nested arrays (`a[].b`) per stripe. Together with the promoted top-level arrays this stays
+/// below the 2,048 arrays the v3 footer can hold.
+const MAX_NESTED_ARRAYS: usize = 1024;
+/// Elements of one array path per stripe, the largest offset v2.7.6 can read.
+const MAX_ARRAY_ELEMENTS: usize = 4_000_000;
+/// Array directory entries (leaf columns and offset levels) per stripe.
+pub(crate) const MAX_ARRAY_DIR_COLS: usize = 4096;
+/// Array cells (elements times columns, present or not) per stripe. A full 32 MiB stripe of
+/// CloudTrail records inside `Records[]` needs about 10 million.
+const MAX_ARRAY_CELLS: usize = 16 << 20;
+
+/// Split a stored array path into its `[]` levels.
+///
+/// v2.7.6 also stored arrays below a key that itself ends in `[]` (`{"a[]": {"b": [1]}}` became
+/// `a[].b` with ONE level), so the text alone is ambiguous and `levels`, the number of stored
+/// offset lists, decides (f033). `levels_of` returns that number for another array of the stripe.
+pub(crate) fn split_array_path<'a>(
+    path: &'a str,
+    levels: usize,
+    levels_of: &dyn Fn(&str) -> Option<usize>,
+) -> Option<Vec<&'a str>> {
+    let naive: Vec<&str> = path.split("[].").collect();
+    if naive.len() == levels {
+        return Some(naive);
+    }
+    if levels == 0 || naive.len() < levels {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(levels);
+    let mut end = path.len();
+    for level in (1..levels).rev() {
+        let at = path[..end]
+            .rmatch_indices("[].")
+            .map(|(i, _)| i)
+            .find(|&i| levels_of(&path[..i]) == Some(level))?;
+        parts.push(&path[at + 3..end]);
+        end = at;
+    }
+    parts.push(&path[..end]);
+    parts.reverse();
+    Some(parts)
+}
 
 /// Decoded nested array-of-structs (or nested array-of-primitives) for one stripe.
 ///
@@ -1140,7 +1252,7 @@ impl ArrayStructStripe {
                     continue;
                 }
                 if let Some(raw_json) = m.strip_prefix("__json__") {
-                    if let Ok(v) = serde_json::from_str::<Value>(raw_json) {
+                    if let Ok(v) = crate::storage::json_depth::from_stored_str::<Value>(raw_json) {
                         items.push(v);
                         continue;
                     }
@@ -1157,7 +1269,7 @@ impl ArrayStructStripe {
             let mut obj = meta_col
                 .and_then(|mc| mc.as_str(elem_idx))
                 .filter(|s| !s.is_empty() && *s != "__null__" && !s.starts_with("__json__"))
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|s| crate::storage::json_depth::from_stored_str::<Value>(s).ok())
                 .and_then(|v| match v {
                     Value::Object(m) => Some(m),
                     _ => None,
@@ -1239,50 +1351,64 @@ pub(crate) fn insert_dotted(root: &mut Map<String, Value>, dotted: &str, val: Va
 // Internal Builders for Segment-Wide Unmapped Thresholding & Stripe Encoding
 // ============================================================================
 
-/// Collect all dotted leaf paths under `unmapped` for one JSON value into `row_paths` (deduped per row).
+/// Increment per-path row counts for all dotted leaf paths under `unmapped` in one JSON value.
 /// Keys containing a literal `.` are never shredded so they stay verbatim in `unmapped_tail`.
-fn collect_unmapped_paths_in_value(val: &Value, prefix: &str, row_paths: &mut HashSet<String>) {
-    match val {
-        Value::Object(map) => {
-            for (k, v) in map {
-                if k.contains('.') {
-                    continue;
+/// Because JSON object keys at every level are unique and `.`-containing keys are skipped, every
+/// dotted path emitted within a single row is strictly unique — no per-row `HashSet` or per-leaf
+/// `String` allocation is needed once a path has been seen once in the segment.
+fn count_unmapped_paths_in_value(
+    val: &Value,
+    path_buf: &mut String,
+    counts: &mut FastHashMap<String, usize>,
+) {
+    if let Value::Object(map) = val {
+        let orig_len = path_buf.len();
+        for (k, v) in map {
+            if k.contains('.') {
+                continue;
+            }
+            path_buf.push('.');
+            path_buf.push_str(k);
+            if path_buf.len() > MAX_COLUMN_PATH_BYTES {
+                path_buf.truncate(orig_len);
+                continue;
+            }
+            match v {
+                Value::Object(sub) if !sub.is_empty() => {
+                    count_unmapped_paths_in_value(v, path_buf, counts);
                 }
-                let next = format!("{prefix}.{k}");
-                match v {
-                    Value::Object(sub) if !sub.is_empty() => {
-                        collect_unmapped_paths_in_value(v, &next, row_paths);
-                    }
-                    Value::Null => {}
-                    _ => {
-                        row_paths.insert(next);
+                Value::Null => {}
+                _ => {
+                    if let Some(cnt) = counts.get_mut(path_buf.as_str()) {
+                        *cnt += 1;
+                    } else {
+                        counts.insert(path_buf.clone(), 1);
                     }
                 }
             }
+            path_buf.truncate(orig_len);
         }
-        _ => {}
     }
 }
 
 /// Scan all records in a segment and determine which `unmapped.*` dotted paths meet the
 /// auto-shredding threshold: `count >= 64 || (count >= 2 && count / total_rows >= 0.01)`
 /// (capped at `MAX_SHREDDED_UNMAPPED_COLS`).
-pub(crate) fn compute_shredded_unmapped_paths(records: &[OcsfRecord]) -> HashSet<String> {
+pub(crate) fn compute_shredded_unmapped_paths(records: &[&OcsfRecord]) -> HashSet<String> {
     let total_rows = records.len();
     if total_rows == 0 {
         return HashSet::new();
     }
 
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut row_paths: HashSet<String> = HashSet::new();
+    let mut counts: FastHashMap<String, usize> =
+        HashMap::with_capacity_and_hasher(32, Xxh3BuildHasher::new());
+    let mut path_buf = String::with_capacity(96);
 
     for rec in records {
         if let Some(unmapped) = rec.payload.get("unmapped") {
-            row_paths.clear();
-            collect_unmapped_paths_in_value(unmapped, "unmapped", &mut row_paths);
-            for p in row_paths.drain() {
-                *counts.entry(p).or_insert(0) += 1;
-            }
+            path_buf.clear();
+            path_buf.push_str("unmapped");
+            count_unmapped_paths_in_value(unmapped, &mut path_buf, &mut counts);
         }
     }
 
@@ -1357,7 +1483,14 @@ fn is_priority_non_unmapped_path(path: &str) -> bool {
         )
 }
 
-fn collect_non_unmapped_paths_in_value(val: &Value, path_buf: &mut String, row_paths: &mut HashSet<String>) {
+/// Count non-`unmapped` leaf/array paths directly into `counts` without per-row `HashSet` or
+/// per-leaf `String` allocations. Because JSON object keys are unique at every level and keys
+/// containing `.` are skipped, each dotted path emitted within one row is strictly unique.
+fn count_non_unmapped_paths_in_value(
+    val: &Value,
+    path_buf: &mut String,
+    counts: &mut FastHashMap<String, usize>,
+) {
     match val {
         Value::Null => {}
         Value::Object(map) => {
@@ -1371,20 +1504,32 @@ fn collect_non_unmapped_paths_in_value(val: &Value, path_buf: &mut String, row_p
                 }
                 path_buf.push('.');
                 path_buf.push_str(k);
-                collect_non_unmapped_paths_in_value(v, path_buf, row_paths);
+                if path_buf.len() <= MAX_COLUMN_PATH_BYTES {
+                    count_non_unmapped_paths_in_value(v, path_buf, counts);
+                }
                 path_buf.truncate(orig_len);
             }
         }
         Value::Array(_) => {
-            row_paths.insert(path_buf.clone());
+            if let Some(cnt) = counts.get_mut(path_buf.as_str()) {
+                *cnt += 1;
+            } else {
+                counts.insert(path_buf.clone(), 1);
+            }
         }
         _ => {
-            row_paths.insert(path_buf.clone());
+            if let Some(cnt) = counts.get_mut(path_buf.as_str()) {
+                *cnt += 1;
+            } else {
+                counts.insert(path_buf.clone(), 1);
+            }
         }
     }
 }
 
-fn select_promoted_non_unmapped_from_counts(counts: HashMap<String, usize>) -> Option<HashSet<String>> {
+fn select_promoted_non_unmapped_from_counts(
+    counts: FastHashMap<String, usize>,
+) -> Option<HashSet<String>> {
     if counts.len() <= MAX_PROMOTED_NON_UNMAPPED_COLS {
         return None;
     }
@@ -1407,25 +1552,21 @@ fn select_promoted_non_unmapped_from_counts(counts: HashMap<String, usize>) -> O
 fn compute_promoted_non_unmapped_paths_iter<'a>(
     records: impl IntoIterator<Item = &'a OcsfRecord>,
 ) -> Option<HashSet<String>> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut row_paths: HashSet<String> = HashSet::new();
+    let mut counts: FastHashMap<String, usize> =
+        HashMap::with_capacity_and_hasher(64, Xxh3BuildHasher::new());
     let mut path_buf = String::with_capacity(96);
     let mut seen_any = false;
 
     for rec in records {
         seen_any = true;
         if let Value::Object(root) = &rec.payload {
-            row_paths.clear();
             for (k, v) in root {
                 if k == "unmapped" || k.contains('.') {
                     continue;
                 }
                 path_buf.clear();
                 path_buf.push_str(k);
-                collect_non_unmapped_paths_in_value(v, &mut path_buf, &mut row_paths);
-            }
-            for p in row_paths.drain() {
-                *counts.entry(p).or_insert(0) += 1;
+                count_non_unmapped_paths_in_value(v, &mut path_buf, &mut counts);
             }
         }
     }
@@ -1441,11 +1582,7 @@ fn compute_promoted_non_unmapped_paths_iter<'a>(
 /// `SegmentFooter` can NEVER exceed `MAX_DECOMPRESSED_CHUNK_BYTES`.
 ///
 /// Returns `None` on the common fast path (`<= 512` distinct paths -> promote all).
-pub(crate) fn compute_promoted_non_unmapped_paths(records: &[OcsfRecord]) -> Option<HashSet<String>> {
-    compute_promoted_non_unmapped_paths_iter(records.iter())
-}
-
-fn compute_promoted_non_unmapped_paths_for_slice(records: &[&OcsfRecord]) -> Option<HashSet<String>> {
+pub(crate) fn compute_promoted_non_unmapped_paths(records: &[&OcsfRecord]) -> Option<HashSet<String>> {
     compute_promoted_non_unmapped_paths_iter(records.iter().copied())
 }
 
@@ -1465,7 +1602,10 @@ pub(crate) fn union_promoted_non_unmapped_paths<'a>(
     for (scalars, arrays) in inputs {
         let mut input_paths: HashSet<String> = HashSet::new();
         for c in scalars {
-            if c.starts_with('_') || c == UNMAPPED_TAIL_COLUMN || c == "unmapped" || c.starts_with("unmapped.") {
+            // Only skip encoder-owned reserved system columns (not user-defined `_`-prefixed
+            // payload keys such as `_custom` / `_env` / `_ecs.version`, which `encode_stripe`
+            // promotes and counts against `MAX_PROMOTED_NON_UNMAPPED_COLS`).
+            if is_reserved_stripe_column(c) || c == "unmapped" || c.starts_with("unmapped.") {
                 continue;
             }
             input_paths.insert(c.clone());
@@ -1538,38 +1678,54 @@ impl ColumnBuilder {
     }
 
     fn new_from_json_value(row_idx: usize, val: &Value) -> Self {
-        let mut presence = PresenceBitmap::new_all_false(row_idx);
+        Self::new_from_json_value_with_cap(row_idx, val, row_idx + 1)
+    }
+
+    fn new_from_json_value_with_cap(row_idx: usize, val: &Value, cap_hint: usize) -> Self {
+        let cap = cap_hint.max(row_idx + 1);
+        let mut presence = PresenceBitmap {
+            len: row_idx,
+            bytes: vec![0u8; row_idx.div_ceil(8)],
+        };
+        presence.bytes.reserve(cap.div_ceil(8).saturating_sub(presence.bytes.len()));
         let mut json_types = None;
         let values = match val {
             Value::String(s) => {
-                let mut v = vec![String::new(); row_idx];
+                let mut v = Vec::with_capacity(cap);
+                v.resize(row_idx, String::new());
                 v.push(s.clone());
                 ColumnValues::String(v)
             }
             Value::Bool(b) => {
-                let mut v = vec![false; row_idx];
+                let mut v = Vec::with_capacity(cap);
+                v.resize(row_idx, false);
                 v.push(*b);
                 ColumnValues::Bool(v)
             }
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
-                    let mut v = vec![0i64; row_idx];
+                    let mut v = Vec::with_capacity(cap);
+                    v.resize(row_idx, 0i64);
                     v.push(i);
                     ColumnValues::Int64(v)
                 } else if let Some(u) = n.as_u64() {
-                    let mut v = vec![0u64; row_idx];
+                    let mut v = Vec::with_capacity(cap);
+                    v.resize(row_idx, 0u64);
                     v.push(u);
                     ColumnValues::UInt64(v)
                 } else {
-                    let mut v = vec![0.0f64; row_idx];
+                    let mut v = Vec::with_capacity(cap);
+                    v.resize(row_idx, 0.0f64);
                     v.push(n.as_f64().unwrap_or(0.0));
                     ColumnValues::Float64(v)
                 }
             }
             other => {
-                let mut v = vec![String::new(); row_idx];
+                let mut v = Vec::with_capacity(cap);
+                v.resize(row_idx, String::new());
                 v.push(serde_json::to_string(other).unwrap_or_default());
-                let mut jt = vec![JTYPE_ABSENT; row_idx];
+                let mut jt = Vec::with_capacity(cap);
+                jt.resize(row_idx, JTYPE_ABSENT);
                 jt.push(JTYPE_JSON);
                 json_types = Some(jt);
                 ColumnValues::String(v)
@@ -1884,15 +2040,34 @@ pub(crate) struct ArrayBuilder {
     elem_count: usize,
     /// Child leaf columns (each of length `elem_count`).
     leaves: BTreeMap<String, ColumnBuilder>,
+    /// Number of `[]` levels, 1 for a top-level array.
+    depth: usize,
+    /// Arrays nested (at any depth) in this one. Each keeps an offset per element of this array.
+    dependents: usize,
 }
 
 impl ArrayBuilder {
-    fn new(parent_array: Option<String>, parent_idx: usize) -> Self {
+    fn new(parent_array: Option<String>, parent_idx: usize, depth: usize) -> Self {
         Self {
             parent_array,
             own_offsets: vec![0u32; parent_idx + 1],
             elem_count: 0,
             leaves: BTreeMap::new(),
+            depth,
+            dependents: 0,
+        }
+    }
+
+    /// Set a value of an encoder-owned leaf (`_json_meta`, primitive elements). There is one of
+    /// each per array, so they are always allowed.
+    fn set_own_leaf(&mut self, budget: &mut ArrayBudget, leaf: &str, elem_idx: usize, val: &Value) {
+        if let Some(col) = self.leaves.get_mut(leaf) {
+            col.set_json_value(elem_idx, val);
+        } else {
+            budget.cells += self.elem_count;
+            budget.dir_cols += 1;
+            self.leaves
+                .insert(leaf.to_string(), ColumnBuilder::new_from_json_value(elem_idx, val));
         }
     }
 
@@ -1904,10 +2079,221 @@ impl ArrayBuilder {
     }
 }
 
+/// What the arrays of one stripe have used so far.
+///
+/// Array columns are dense: every leaf has a cell for every element of its array, and every nested
+/// array has an offset for every parent element. A few MiB of JSON whose elements all use
+/// different keys would grow quadratically and give a footer too large to read (f065). Whatever
+/// does not fit stays as JSON: a top-level array in `unmapped_tail`, like the columns past the
+/// 512-column cap, a nested one in the `_json_meta` of its element.
+struct ArrayBudget {
+    nested_arrays: usize,
+    dir_cols: usize,
+    max_dir_cols: usize,
+    cells: usize,
+    /// Something was kept as JSON, see [`EncodedStripe::arrays_as_json`].
+    refused: bool,
+}
+
+impl ArrayBudget {
+    fn try_add_cells(&mut self, cells: usize) -> bool {
+        match self.cells.checked_add(cells) {
+            Some(total) if total <= MAX_ARRAY_CELLS => {
+                self.cells = total;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn try_add_leaf(&mut self, elem_count: usize) -> bool {
+        if self.dir_cols >= self.max_dir_cols || !self.try_add_cells(elem_count) {
+            self.refused = true;
+            return false;
+        }
+        self.dir_cols += 1;
+        true
+    }
+}
+
+/// The nested arrays of one stripe while it is encoded.
+struct ArrayEncoder {
+    arrays: BTreeMap<String, ArrayBuilder>,
+    budget: ArrayBudget,
+}
+
+/// `_json_meta` content of one array element.
+enum ElementMeta<'a> {
+    Null,
+    Json(&'a Value),
+    Fields(Map<String, Value>),
+}
+
+/// A nested array found in an element: path below the element, element index, items.
+type NestedArray<'a> = (String, usize, &'a [Value]);
+
+impl ArrayEncoder {
+    fn new(max_dir_cols: usize) -> Self {
+        Self {
+            arrays: BTreeMap::new(),
+            budget: ArrayBudget {
+                nested_arrays: 0,
+                dir_cols: 0,
+                max_dir_cols,
+                cells: 0,
+                refused: false,
+            },
+        }
+    }
+
+    /// Reserve room for `n` more elements of `path`, creating its builder if needed.
+    fn admit(&mut self, path: &str, parent: Option<&str>, parent_idx: usize, n: usize) -> bool {
+        if let Some(b) = self.arrays.get(path) {
+            return b.parent_array.as_deref() == parent
+                && b.elem_count + n <= MAX_ARRAY_ELEMENTS
+                && self
+                    .budget
+                    .try_add_cells(n.saturating_mul(1 + b.leaves.len() + b.dependents));
+        }
+        let mut ancestors: Vec<String> = Vec::new();
+        let mut ancestor_elems = 0usize;
+        let mut cur = parent;
+        while let Some(b) = cur.and_then(|name| self.arrays.get(name)) {
+            ancestors.push(cur.unwrap_or_default().to_string());
+            ancestor_elems += b.elem_count;
+            cur = b.parent_array.as_deref();
+        }
+        let depth = ancestors.len() + 1;
+        // Readers find the levels by splitting at `[].`, so a key that contains `[]` itself must
+        // not become part of an array path (f033).
+        let unambiguous = path.matches("[]").count() == depth - 1
+            && path.matches("[].").count() == depth - 1;
+        if !unambiguous
+            || depth > MAX_ENCODED_ARRAY_DEPTH
+            || path.len() > MAX_COLUMN_PATH_BYTES
+            || n > MAX_ARRAY_ELEMENTS
+            || (depth > 1 && self.budget.nested_arrays >= MAX_NESTED_ARRAYS)
+            || self.budget.dir_cols + depth > self.budget.max_dir_cols
+            || !self.budget.try_add_cells(n + ancestor_elems)
+        {
+            return false;
+        }
+        self.budget.dir_cols += depth;
+        self.budget.nested_arrays += usize::from(depth > 1);
+        for name in &ancestors {
+            if let Some(b) = self.arrays.get_mut(name) {
+                b.dependents += 1;
+            }
+        }
+        self.arrays.insert(
+            path.to_string(),
+            ArrayBuilder::new(parent.map(str::to_string), parent_idx, depth),
+        );
+        true
+    }
+
+    /// Encode `items` as elements of `array_path`. Returns `false`, with nothing written, if the
+    /// array cannot have columns in this stripe; the caller then keeps it as JSON.
+    #[must_use]
+    fn encode_items(
+        &mut self,
+        array_path: &str,
+        parent_array: Option<&str>,
+        parent_idx: usize,
+        items: &[Value],
+    ) -> bool {
+        if !self.admit(array_path, parent_array, parent_idx, items.len()) {
+            self.budget.refused = true;
+            return false;
+        }
+        let Some(builder) = self.arrays.get_mut(array_path) else {
+            return false;
+        };
+        let budget = &mut self.budget;
+        builder.pad_parent_to(parent_idx);
+        let start_elem = builder.elem_count;
+        builder.elem_count = start_elem + items.len();
+        builder.pad_parent_to(parent_idx + 1);
+
+        let mut nested: Vec<NestedArray<'_>> = Vec::new();
+        let mut metas: BTreeMap<usize, ElementMeta<'_>> = BTreeMap::new();
+        for (offset, item) in items.iter().enumerate() {
+            let elem_idx = start_elem + offset;
+            match item {
+                Value::Null => {
+                    metas.insert(elem_idx, ElementMeta::Null);
+                }
+                Value::Object(map) => {
+                    let mut child_path = String::with_capacity(48);
+                    let mut elem_meta = Map::new();
+                    encode_array_element_object(
+                        map,
+                        elem_idx,
+                        &mut child_path,
+                        builder,
+                        budget,
+                        &mut nested,
+                        &mut elem_meta,
+                    );
+                    if !elem_meta.is_empty() {
+                        metas.insert(elem_idx, ElementMeta::Fields(elem_meta));
+                    }
+                }
+                Value::Array(_) => {
+                    metas.insert(elem_idx, ElementMeta::Json(item));
+                }
+                // Primitive array element (e.g., `resources[].labels[]` strings)
+                _ => builder.set_own_leaf(budget, PRIMITIVE_ELEM_LEAF, elem_idx, item),
+            }
+        }
+
+        // Nested arrays (e.g. `resources[].labels`, `attacks[].tactics`). One that does not fit
+        // goes into the `_json_meta` of its element, so that leaf is written last.
+        for (child_path, elem_idx, sub_items) in nested {
+            let nested_path = format!("{array_path}[].{child_path}");
+            if !self.encode_items(&nested_path, Some(array_path), elem_idx, sub_items) {
+                let meta = metas
+                    .entry(elem_idx)
+                    .or_insert_with(|| ElementMeta::Fields(Map::new()));
+                if let ElementMeta::Fields(fields) = meta {
+                    insert_dotted(fields, &child_path, Value::Array(sub_items.to_vec()));
+                }
+            }
+        }
+
+        if let Some(builder) = self.arrays.get_mut(array_path) {
+            for (elem_idx, meta) in metas {
+                let cell = match meta {
+                    ElementMeta::Null => "__null__".to_string(),
+                    ElementMeta::Json(item) => format!(
+                        "__json__{}",
+                        serde_json::to_string(item).unwrap_or_else(|_| "[]".to_string())
+                    ),
+                    ElementMeta::Fields(fields) => {
+                        serde_json::to_string(&Value::Object(fields)).unwrap_or_default()
+                    }
+                };
+                builder.set_own_leaf(
+                    &mut self.budget,
+                    COL_JSON_META,
+                    elem_idx,
+                    &Value::String(cell),
+                );
+            }
+        }
+        true
+    }
+}
+
 /// Encoded columnar representation of one stripe ready for independent per-column compression.
 pub(crate) struct EncodedStripe {
     pub scalar_columns: BTreeMap<String, ColumnData>,
     pub arrays: BTreeMap<String, ArrayStructStripe>,
+    /// An array, or a field of one, did not fit the [`ArrayBudget`] and was kept as JSON.
+    pub arrays_as_json: bool,
+    /// Top-level arrays that were kept as JSON for at least one row. The segment lists them with
+    /// its array paths, so queries on them do not skip it.
+    pub json_array_paths: BTreeSet<String>,
 }
 
 /// Encode a stripe of `OcsfRecord`s into Dremel-lite scalar columns, nested arrays-of-structs,
@@ -1916,22 +2302,31 @@ pub(crate) struct EncodedStripe {
 /// Enforces a hard cap of `MAX_PROMOTED_NON_UNMAPPED_COLS` (`512`) promoted non-`unmapped`
 /// scalar/array columns per stripe, spilling excess dynamic keys losslessly into `unmapped_tail`
 /// under [`UNMAPPED_TAIL_SPILLED_ROOT_KEY`].
+///
+/// `max_array_dir_cols` bounds the array columns of this stripe (at most [`MAX_ARRAY_DIR_COLS`]);
+/// the segment writer lowers it as the footer fills up.
 pub(crate) fn encode_stripe(
     records: &[&OcsfRecord],
     shredded_unmapped: &HashSet<String>,
-    promoted_non_unmapped: Option<&HashSet<String>>,
+    promoted_non_unmapped: PromotedNonUnmapped<'_>,
+    max_array_dir_cols: usize,
 ) -> EncodedStripe {
     let row_count = records.len();
-    let local_promoted = if promoted_non_unmapped.is_none() {
-        compute_promoted_non_unmapped_paths_for_slice(records)
-    } else {
-        None
+    let local_promoted = match promoted_non_unmapped {
+        PromotedNonUnmapped::Compute => compute_promoted_non_unmapped_paths(records),
+        PromotedNonUnmapped::All | PromotedNonUnmapped::Subset(_) => None,
     };
-    let eff_promoted = promoted_non_unmapped.or(local_promoted.as_ref());
-    let mut promoted_non_unmapped_seen: HashSet<String> = HashSet::new();
+    let eff_promoted = match promoted_non_unmapped {
+        PromotedNonUnmapped::Compute => local_promoted.as_ref(),
+        PromotedNonUnmapped::All => None,
+        PromotedNonUnmapped::Subset(set) => Some(set),
+    };
+    let mut promoted_non_unmapped_seen: FastHashSet<String> =
+        HashSet::with_capacity_and_hasher(64, Xxh3BuildHasher::new());
 
-    let mut scalars: BTreeMap<String, ColumnBuilder> = BTreeMap::new();
-    let mut arrays: BTreeMap<String, ArrayBuilder> = BTreeMap::new();
+    let mut scalars: FastHashMap<String, ColumnBuilder> =
+        HashMap::with_capacity_and_hasher(64, Xxh3BuildHasher::new());
+    let mut arrays = ArrayEncoder::new(max_array_dir_cols);
 
     // Built-in system columns.
     let mut id_col = ColumnBuilder::new_fixed16(row_count);
@@ -1944,6 +2339,7 @@ pub(crate) fn encode_stripe(
     let mut unmapped_tail_col = ColumnBuilder::new_strings(row_count);
     let mut json_meta_col = ColumnBuilder::new_strings(row_count);
     let mut has_any_json_meta = false;
+    let mut json_array_paths: BTreeSet<String> = BTreeSet::new();
 
     let mut path_buf = String::with_capacity(96);
 
@@ -2009,10 +2405,13 @@ pub(crate) fn encode_stripe(
                                 } else {
                                     umap
                                 };
+                                path_buf.clear();
+                                path_buf.push_str("unmapped");
                                 encode_unmapped_object(
                                     umap,
-                                    "unmapped",
+                                    &mut path_buf,
                                     row_idx,
+                                    row_count,
                                     shredded_unmapped,
                                     &mut scalars,
                                     &mut arrays,
@@ -2045,12 +2444,14 @@ pub(crate) fn encode_stripe(
                     v,
                     &mut path_buf,
                     row_idx,
+                    row_count,
                     eff_promoted,
                     &mut promoted_non_unmapped_seen,
                     &mut scalars,
                     &mut arrays,
                     &mut spilled_root,
                     &mut meta_map,
+                    &mut json_array_paths,
                 );
             }
         }
@@ -2088,7 +2489,7 @@ pub(crate) fn encode_stripe(
         }
 
         // Close top-level array offsets for this row.
-        for arr in arrays.values_mut() {
+        for arr in arrays.arrays.values_mut() {
             if arr.parent_array.is_none() {
                 arr.pad_parent_to(row_idx + 1);
             }
@@ -2129,9 +2530,11 @@ pub(crate) fn encode_stripe(
     }
 
     // Pad nested arrays' `own_offsets` to their parent's final `elem_count`.
-    // Process in topological order (by nesting depth = count of "[]").
+    // Process in topological order (by nesting depth).
+    let arrays_as_json = arrays.budget.refused;
+    let mut arrays = arrays.arrays;
     let mut array_keys: Vec<String> = arrays.keys().cloned().collect();
-    array_keys.sort_by_key(|k| k.matches("[]").count());
+    array_keys.sort_by_key(|k| arrays[k].depth);
 
     let mut final_counts: HashMap<String, usize> = HashMap::new();
     for key in &array_keys {
@@ -2183,13 +2586,16 @@ pub(crate) fn encode_stripe(
     EncodedStripe {
         scalar_columns,
         arrays: finished_arrays,
+        arrays_as_json,
+        json_array_paths,
     }
 }
 
 fn set_scalar(
-    scalars: &mut BTreeMap<String, ColumnBuilder>,
+    scalars: &mut FastHashMap<String, ColumnBuilder>,
     path: &str,
     row_idx: usize,
+    row_count: usize,
     val: &Value,
 ) {
     if let Some(builder) = scalars.get_mut(path) {
@@ -2197,26 +2603,30 @@ fn set_scalar(
     } else {
         scalars.insert(
             path.to_string(),
-            ColumnBuilder::new_from_json_value(row_idx, val),
+            ColumnBuilder::new_from_json_value_with_cap(row_idx, val, row_count),
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_unmapped_object(
     umap: &Map<String, Value>,
-    prefix: &str,
+    path_buf: &mut String,
     row_idx: usize,
+    row_count: usize,
     shredded_unmapped: &HashSet<String>,
-    scalars: &mut BTreeMap<String, ColumnBuilder>,
-    arrays: &mut BTreeMap<String, ArrayBuilder>,
+    scalars: &mut FastHashMap<String, ColumnBuilder>,
+    arrays: &mut ArrayEncoder,
     tail_out: &mut Map<String, Value>,
 ) {
+    let orig_len = path_buf.len();
     for (k, v) in umap {
         if k.contains('.') {
             tail_out.insert(k.clone(), v.clone());
             continue;
         }
-        let full_path = format!("{prefix}.{k}");
+        path_buf.push('.');
+        path_buf.push_str(k);
         match v {
             Value::Null => {
                 tail_out.insert(k.clone(), Value::Null);
@@ -2224,37 +2634,41 @@ fn encode_unmapped_object(
             Value::Object(sub) => {
                 if sub.is_empty() {
                     tail_out.insert(k.clone(), Value::Object(Map::new()));
-                    continue;
-                }
-                let mut sub_tail = Map::new();
-                encode_unmapped_object(
-                    sub,
-                    &full_path,
-                    row_idx,
-                    shredded_unmapped,
-                    scalars,
-                    arrays,
-                    &mut sub_tail,
-                );
-                if !sub_tail.is_empty() {
-                    tail_out.insert(k.clone(), Value::Object(sub_tail));
+                } else {
+                    let mut sub_tail = Map::new();
+                    encode_unmapped_object(
+                        sub,
+                        path_buf,
+                        row_idx,
+                        row_count,
+                        shredded_unmapped,
+                        scalars,
+                        arrays,
+                        &mut sub_tail,
+                    );
+                    if !sub_tail.is_empty() {
+                        tail_out.insert(k.clone(), Value::Object(sub_tail));
+                    }
                 }
             }
             Value::Array(items) => {
-                if shredded_unmapped.contains(&full_path) && !items.is_empty() {
-                    encode_array_items(&full_path, None, row_idx, items, arrays);
+                if shredded_unmapped.contains(path_buf.as_str()) && !items.is_empty() {
+                    if !arrays.encode_items(path_buf, None, row_idx, items) {
+                        tail_out.insert(k.clone(), v.clone());
+                    }
                 } else {
                     tail_out.insert(k.clone(), v.clone());
                 }
             }
             _ => {
-                if shredded_unmapped.contains(&full_path) {
-                    set_scalar(scalars, &full_path, row_idx, v);
+                if shredded_unmapped.contains(path_buf.as_str()) {
+                    set_scalar(scalars, path_buf.as_str(), row_idx, row_count, v);
                 } else {
                     tail_out.insert(k.clone(), v.clone());
                 }
             }
         }
+        path_buf.truncate(orig_len);
     }
 }
 
@@ -2263,13 +2677,19 @@ fn encode_top_level_value(
     val: &Value,
     path_buf: &mut String,
     row_idx: usize,
+    row_count: usize,
     promoted_non_unmapped: Option<&HashSet<String>>,
-    promoted_non_unmapped_seen: &mut HashSet<String>,
-    scalars: &mut BTreeMap<String, ColumnBuilder>,
-    arrays: &mut BTreeMap<String, ArrayBuilder>,
+    promoted_non_unmapped_seen: &mut FastHashSet<String>,
+    scalars: &mut FastHashMap<String, ColumnBuilder>,
+    arrays: &mut ArrayEncoder,
     spilled_root: &mut Map<String, Value>,
     meta_map: &mut Map<String, Value>,
+    json_array_paths: &mut BTreeSet<String>,
 ) {
+    if path_buf.len() > MAX_COLUMN_PATH_BYTES {
+        insert_dotted(meta_map, path_buf, val.clone());
+        return;
+    }
     match val {
         Value::Null => {
             insert_dotted(meta_map, path_buf, Value::Null);
@@ -2291,12 +2711,14 @@ fn encode_top_level_value(
                     v,
                     path_buf,
                     row_idx,
+                    row_count,
                     promoted_non_unmapped,
                     promoted_non_unmapped_seen,
                     scalars,
                     arrays,
                     spilled_root,
                     meta_map,
+                    json_array_paths,
                 );
                 path_buf.truncate(orig_len);
             }
@@ -2319,10 +2741,20 @@ fn encode_top_level_value(
             if items.is_empty() {
                 insert_dotted(meta_map, path_buf, Value::Array(Vec::new()));
             }
-            let array_path = path_buf.clone();
-            encode_array_items(&array_path, None, row_idx, items, arrays);
+            if !arrays.encode_items(path_buf, None, row_idx, items) && !items.is_empty() {
+                insert_dotted(spilled_root, path_buf, val.clone());
+                if !path_buf.contains("[]") {
+                    json_array_paths.insert(path_buf.clone());
+                }
+            }
         }
         _ => {
+            // Fast path: a path already in `scalars` was already admitted & promoted, so one
+            // O(1) hash lookup handles 99.9%+ of fields without a second set lookup or B-tree walk.
+            if let Some(builder) = scalars.get_mut(path_buf.as_str()) {
+                builder.set_json_value(row_idx, val);
+                return;
+            }
             let can_promote = if promoted_non_unmapped_seen.contains(path_buf.as_str()) {
                 true
             } else if promoted_non_unmapped.is_none_or(|allowed| allowed.contains(path_buf.as_str()))
@@ -2334,7 +2766,10 @@ fn encode_top_level_value(
                 false
             };
             if can_promote {
-                set_scalar(scalars, path_buf, row_idx, val);
+                scalars.insert(
+                    path_buf.clone(),
+                    ColumnBuilder::new_from_json_value_with_cap(row_idx, val, row_count),
+                );
             } else {
                 insert_dotted(spilled_root, path_buf, val.clone());
             }
@@ -2342,117 +2777,13 @@ fn encode_top_level_value(
     }
 }
 
-fn encode_array_items(
-    array_path: &str,
-    parent_array: Option<&str>,
-    parent_idx: usize,
-    items: &[Value],
-    arrays: &mut BTreeMap<String, ArrayBuilder>,
-) {
-    // Ensure array builder exists and is padded to `parent_idx`.
-    let start_elem = {
-        let builder = arrays
-            .entry(array_path.to_string())
-            .or_insert_with(|| ArrayBuilder::new(parent_array.map(|s| s.to_string()), parent_idx));
-        builder.pad_parent_to(parent_idx);
-        builder.elem_count
-    };
-
-    // Reserve element indices for all items in this array and collect nested sub-arrays to emit.
-    let mut nested_subarrays: Vec<(String, usize, Vec<Value>)> = Vec::new();
-
-    {
-        let builder = arrays.get_mut(array_path).unwrap();
-        for (offset, item) in items.iter().enumerate() {
-            let elem_idx = start_elem + offset;
-            match item {
-                Value::Null => {
-                    let null_marker = Value::String("__null__".to_string());
-                    if let Some(leaf) = builder.leaves.get_mut(COL_JSON_META) {
-                        leaf.set_json_value(elem_idx, &null_marker);
-                    } else {
-                        builder.leaves.insert(
-                            COL_JSON_META.to_string(),
-                            ColumnBuilder::new_from_json_value(elem_idx, &null_marker),
-                        );
-                    }
-                }
-                Value::Object(map) => {
-                    let mut child_path = String::with_capacity(48);
-                    let mut elem_meta = Map::new();
-                    encode_array_element_object(
-                        map,
-                        array_path,
-                        elem_idx,
-                        &mut child_path,
-                        &mut builder.leaves,
-                        &mut nested_subarrays,
-                        &mut elem_meta,
-                    );
-                    if !elem_meta.is_empty() {
-                        let meta_val = Value::String(
-                            serde_json::to_string(&Value::Object(elem_meta)).unwrap_or_default(),
-                        );
-                        if let Some(leaf) = builder.leaves.get_mut(COL_JSON_META) {
-                            leaf.set_json_value(elem_idx, &meta_val);
-                        } else {
-                            builder.leaves.insert(
-                                COL_JSON_META.to_string(),
-                                ColumnBuilder::new_from_json_value(elem_idx, &meta_val),
-                            );
-                        }
-                    }
-                }
-                Value::Array(_) => {
-                    let marker = Value::String(format!(
-                        "__json__{}",
-                        serde_json::to_string(item).unwrap_or_else(|_| "[]".to_string())
-                    ));
-                    if let Some(leaf) = builder.leaves.get_mut(COL_JSON_META) {
-                        leaf.set_json_value(elem_idx, &marker);
-                    } else {
-                        builder.leaves.insert(
-                            COL_JSON_META.to_string(),
-                            ColumnBuilder::new_from_json_value(elem_idx, &marker),
-                        );
-                    }
-                }
-                _ => {
-                    // Primitive array element (e.g., `resources[].labels[]` strings)
-                    if let Some(leaf) = builder.leaves.get_mut(PRIMITIVE_ELEM_LEAF) {
-                        leaf.set_json_value(elem_idx, item);
-                    } else {
-                        builder.leaves.insert(
-                            PRIMITIVE_ELEM_LEAF.to_string(),
-                            ColumnBuilder::new_from_json_value(elem_idx, item),
-                        );
-                    }
-                }
-            }
-        }
-        builder.elem_count = start_elem + items.len();
-        builder.pad_parent_to(parent_idx + 1);
-    }
-
-    // Recursively encode any nested arrays (e.g., `resources[].labels`, `attacks[].tactics`)!
-    for (nested_path, parent_elem_idx, sub_items) in nested_subarrays {
-        encode_array_items(
-            &nested_path,
-            Some(array_path),
-            parent_elem_idx,
-            &sub_items,
-            arrays,
-        );
-    }
-}
-
-fn encode_array_element_object(
-    map: &Map<String, Value>,
-    array_path: &str,
+fn encode_array_element_object<'a>(
+    map: &'a Map<String, Value>,
     elem_idx: usize,
     child_path: &mut String,
-    leaves: &mut BTreeMap<String, ColumnBuilder>,
-    nested_subarrays: &mut Vec<(String, usize, Vec<Value>)>,
+    builder: &mut ArrayBuilder,
+    budget: &mut ArrayBudget,
+    nested: &mut Vec<NestedArray<'a>>,
     elem_meta: &mut Map<String, Value>,
 ) {
     let orig_len = child_path.len();
@@ -2472,6 +2803,11 @@ fn encode_array_element_object(
             child_path.push('.');
         }
         child_path.push_str(k);
+        if child_path.len() > MAX_COLUMN_PATH_BYTES {
+            insert_dotted(elem_meta, child_path, v.clone());
+            child_path.truncate(orig_len);
+            continue;
+        }
         match v {
             Value::Null => {
                 insert_dotted(elem_meta, child_path, Value::Null);
@@ -2482,11 +2818,11 @@ fn encode_array_element_object(
                 } else {
                     encode_array_element_object(
                         sub,
-                        array_path,
                         elem_idx,
                         child_path,
-                        leaves,
-                        nested_subarrays,
+                        builder,
+                        budget,
+                        nested,
                         elem_meta,
                     );
                 }
@@ -2495,14 +2831,15 @@ fn encode_array_element_object(
                 if sub_items.is_empty() {
                     insert_dotted(elem_meta, child_path, Value::Array(Vec::new()));
                 }
-                let nested_path = format!("{array_path}[].{child_path}");
-                nested_subarrays.push((nested_path, elem_idx, sub_items.clone()));
+                nested.push((child_path.clone(), elem_idx, sub_items.as_slice()));
             }
             _ => {
-                if let Some(leaf) = leaves.get_mut(child_path.as_str()) {
+                if let Some(leaf) = builder.leaves.get_mut(child_path.as_str()) {
                     leaf.set_json_value(elem_idx, v);
-                } else if leaves.len() < MAX_PROMOTED_NON_UNMAPPED_COLS {
-                    leaves.insert(
+                } else if builder.leaves.len() < MAX_PROMOTED_NON_UNMAPPED_COLS
+                    && budget.try_add_leaf(builder.elem_count)
+                {
+                    builder.leaves.insert(
                         child_path.clone(),
                         ColumnBuilder::new_from_json_value(elem_idx, v),
                     );
@@ -2714,7 +3051,7 @@ mod mythos_f030_reserved_column_tests {
     fn mythos_f030_payload_keys_never_overwrite_system_columns() {
         let records: Vec<OcsfRecord> = (0..4).map(|i| rec(i, hostile_payload(i))).collect();
         let refs: Vec<&OcsfRecord> = records.iter().collect();
-        let stripe = encode_stripe(&refs, &HashSet::new(), None);
+        let stripe = encode_stripe(&refs, &HashSet::new(), PromotedNonUnmapped::Compute, MAX_ARRAY_DIR_COLS);
 
         // System columns keep their encoder-owned types and values for EVERY row.
         let id_col = &stripe.scalar_columns[COL_ID];
@@ -2792,7 +3129,7 @@ mod mythos_f030_reserved_column_tests {
             "unmapped": { "vendor": "x" }
         });
         let r = rec(1, payload);
-        let stripe = encode_stripe(&[&r], &HashSet::new(), None);
+        let stripe = encode_stripe(&[&r], &HashSet::new(), PromotedNonUnmapped::Compute, MAX_ARRAY_DIR_COLS);
         assert!(stripe.scalar_columns.contains_key("user.name"));
         assert!(stripe.scalar_columns.contains_key("user._uid"));
         assert!(stripe.scalar_columns.contains_key("_custom"));
@@ -2845,7 +3182,7 @@ mod mythos_f030_reserved_column_tests {
         assert_eq!(rev_arr.try_row_leaf_range(0), None);
         assert_eq!(rev_arr.reconstruct_row(0), json!([]));
 
-        // Case 4: nesting depth > MAX_ARRAY_NESTING_DEPTH (17 levels) must fail closed.
+        // Case 4: nesting depth > MAX_ARRAY_NESTING_DEPTH must fail closed.
         let deep_levels: Vec<Vec<u32>> = (0..=MAX_ARRAY_NESTING_DEPTH)
             .map(|_| vec![0, 1])
             .collect();
@@ -2857,5 +3194,130 @@ mod mythos_f030_reserved_column_tests {
         };
         assert_eq!(deep_arr.try_row_leaf_range(0), None);
         assert_eq!(deep_arr.try_reconstruct_row(0), None);
+    }
+
+    #[test]
+    fn nan6233_promoted_non_unmapped_all_matches_compute_and_subset_is_deterministic() {
+        // Common fast path (<= 512 distinct paths): `All` skips re-scanning and produces identical
+        // columns to `Compute`.
+        let small_recs: Vec<OcsfRecord> = (0..16)
+            .map(|i| {
+                rec(
+                    i,
+                    json!({
+                        "class_uid": 3002,
+                        "user": { "name": format!("u{i}"), "domain": "CORP" },
+                        "src_endpoint": { "ip": format!("10.0.0.{i}") },
+                        "observables": [{ "name": "ip", "value": format!("10.0.0.{i}") }],
+                        "unmapped": { "k1": i, "k2": { "nested": "v" }, "dot.key": "skip" }
+                    }),
+                )
+            })
+            .collect();
+        let small_refs: Vec<&OcsfRecord> = small_recs.iter().collect();
+        assert!(compute_promoted_non_unmapped_paths(&small_refs).is_none());
+        let s_compute = encode_stripe(&small_refs, &HashSet::new(), PromotedNonUnmapped::Compute, MAX_ARRAY_DIR_COLS);
+        let s_all = encode_stripe(&small_refs, &HashSet::new(), PromotedNonUnmapped::All, MAX_ARRAY_DIR_COLS);
+        assert_eq!(
+            s_compute.scalar_columns.keys().collect::<Vec<_>>(),
+            s_all.scalar_columns.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            s_compute.arrays.keys().collect::<Vec<_>>(),
+            s_all.arrays.keys().collect::<Vec<_>>()
+        );
+
+        // Overflow path (> 512 distinct non-unmapped paths): priority + frequency + lexicographic
+        // tie-breaking must be 100% deterministic across repeated calls.
+        let mut wide_recs = Vec::new();
+        for i in 0..8u64 {
+            let mut labels = Map::new();
+            for k in 0..600usize {
+                // Make `k000..k099` appear in all 8 rows, rest in 4 rows to exercise frequency +
+                // lexicographic tie-breaking.
+                if k < 100 || i < 4 {
+                    labels.insert(format!("k{k:03}"), json!(k));
+                }
+            }
+            wide_recs.push(rec(
+                i,
+                json!({
+                    "class_uid": 3002,
+                    "raw_data": "keep-priority",
+                    "user": { "name": "alice" },
+                    "metadata": { "labels": Value::Object(labels) },
+                }),
+            ));
+        }
+        let wide_refs: Vec<&OcsfRecord> = wide_recs.iter().collect();
+        let subset_a = compute_promoted_non_unmapped_paths(&wide_refs)
+            .expect("> 512 paths must return Subset");
+        let subset_b = compute_promoted_non_unmapped_paths(&wide_refs)
+            .expect("> 512 paths must return Subset");
+        assert_eq!(subset_a.len(), MAX_PROMOTED_NON_UNMAPPED_COLS);
+        assert_eq!(subset_a, subset_b, "subset selection must be 100% deterministic");
+        assert!(subset_a.contains("raw_data"), "priority path must survive cap");
+        assert!(subset_a.contains("user.name"), "priority path must survive cap");
+        assert!(subset_a.contains("metadata.labels.k000"), "high-frequency path must survive cap");
+        assert!(!subset_a.contains("metadata.labels.k599"), "lex-tail tie must be evicted");
+
+        let s_sub = encode_stripe(
+            &wide_refs,
+            &HashSet::new(),
+            PromotedNonUnmapped::Subset(&subset_a),
+            MAX_ARRAY_DIR_COLS,
+        );
+        let s_comp_wide = encode_stripe(&wide_refs, &HashSet::new(), PromotedNonUnmapped::Compute, MAX_ARRAY_DIR_COLS);
+        assert_eq!(
+            s_sub.scalar_columns.keys().collect::<Vec<_>>(),
+            s_comp_wide.scalar_columns.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn nan6233_union_promoted_counts_underscore_user_cols_and_detects_spill() {
+        // Input segment has 1 `_`-prefixed user column (`_custom`) + 511 other promoted
+        // non-`unmapped` columns (= 512 == MAX_PROMOTED_NON_UNMAPPED_COLS) plus `unmapped_tail`
+        // (meaning root keys may have spilled) and reserved system columns (`_id`, `_event_time_ms`).
+        let mut input_a: Vec<String> = vec![
+            COL_ID.to_string(),
+            COL_EVENT_TIME_MS.to_string(),
+            UNMAPPED_TAIL_COLUMN.to_string(),
+            "_custom".to_string(),
+            "raw_data".to_string(),
+            "user.name".to_string(),
+            "src_endpoint.ip".to_string(),
+        ];
+        for i in 0..508usize {
+            input_a.push(format!("metadata.labels.k{i:03}"));
+        }
+        // Input B adds extra keys so union > 512, AND even with input A alone, `_custom` + 511
+        // others == 512 + `unmapped_tail` MUST trigger `may_have_spilled` and return `Some(...)`!
+        let only_a = union_promoted_non_unmapped_paths([(input_a.as_slice(), &[][..])])
+            .expect("_custom + 511 cols + unmapped_tail must detect potential spill and NOT return None");
+        assert_eq!(only_a.len(), MAX_PROMOTED_NON_UNMAPPED_COLS);
+        assert!(only_a.contains("_custom"), "user `_custom` column must be counted and preserved");
+        assert!(only_a.contains("raw_data"), "priority path `raw_data` must be preserved");
+        assert!(only_a.contains("user.name"), "priority path `user.name` must be preserved");
+        assert!(
+            only_a.contains("src_endpoint.ip"),
+            "priority path `src_endpoint.ip` must be preserved"
+        );
+        assert!(!only_a.contains(COL_ID), "reserved system columns must remain excluded");
+        assert!(
+            !only_a.contains(UNMAPPED_TAIL_COLUMN),
+            "unmapped_tail must remain excluded"
+        );
+
+        let input_b: Vec<String> = (0..16usize).map(|i| format!("extra.b{i:02}")).collect();
+        let merged = union_promoted_non_unmapped_paths([
+            (input_a.as_slice(), &[][..]),
+            (input_b.as_slice(), &[][..]),
+        ])
+        .expect("merged > 512 paths must return ranked Subset");
+        assert_eq!(merged.len(), MAX_PROMOTED_NON_UNMAPPED_COLS);
+        assert!(merged.contains("raw_data"));
+        assert!(merged.contains("user.name"));
+        assert!(merged.contains("src_endpoint.ip"));
     }
 }

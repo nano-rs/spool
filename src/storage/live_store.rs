@@ -51,6 +51,8 @@ use crate::storage::entity_directory::{
     PgAssetIpInput, PgUserRegistryInput, SegmentIdentitySidecar,
     DEFAULT_ENTITY_DIR_RETENTION_DAYS, ENTITY_DIR_DEFAULT_FILE_NAME,
 };
+use crate::storage::gdpr_fit::{best_fit, inside_ascii_word, subject_fit, Fit};
+use crate::storage::hot_tail::{HotTailConfig, HotTailRing};
 use crate::storage::object_store::{
     CachedObjectSource, ColdTierConfig, ColdTierFormat, ColdTierProvider, LocalFsObjectStore,
     NvmeRangeCache, ObjectMeta, ObjectStore,
@@ -669,12 +671,31 @@ pub const DEFAULT_ORPHAN_SWEEP_SECS: u64 = 3_600;
 /// Fallback maximum total WAL bytes on disk when `statvfs` is unavailable (`2 GiB`).
 pub const DEFAULT_MAX_WAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Environment variable overriding the maximum total WAL bytes on disk (`"auto"` / unset derives
-/// `clamp(25% of WAL filesystem capacity, 2 GiB, 64 GiB)` via [`nano_budget::disk_budget`]).
+/// `clamp(min(25% of WAL FS, available + existing WAL), 256 MiB, 64 GiB)` via
+/// [`nano_budget::disk_budget`] and [`auto_wal_cap_bytes_for_budget`]).
 pub const MAX_WAL_BYTES_ENV: &str = "NANO_OCSF_MAX_WAL_BYTES";
+
+/// Compute the auto-sized WAL cap from a filesystem capacity snapshot and existing on-disk WAL
+/// usage (`NAN-6247`, Fable R2 P1-1):
+/// `clamp(min(25% of WAL FS, available + existing WAL), 256 MiB, 64 GiB)`.
+///
+/// Credits existing WAL bytes back into `available_bytes` so warm restarts never slash their own
+/// cap, and floors at [`MIN_WAL_CAP_BYTES`] (`256 MiB`) so full/near-full PVCs or `< 1 GiB`
+/// dev/CI/Cloudflare volumes never return `0` (disabling WAL caps) or fail [`validate_wal_sizing`].
+#[inline]
+pub fn auto_wal_cap_bytes_for_budget(
+    budget: nano_budget::DiskBudget,
+    existing_wal_bytes: u64,
+) -> u64 {
+    budget
+        .wal_cap_bytes_with_existing(existing_wal_bytes)
+        .max(MIN_WAL_CAP_BYTES)
+}
 
 /// Resolve the maximum WAL byte cap for `wal_dir`:
 /// 1. Explicit `NANO_OCSF_MAX_WAL_BYTES` (when set and not empty / `"auto"`; `"0"` disables).
-/// 2. `nano_budget::disk_budget(wal_dir)` -> [`nano_budget::DiskBudget::wal_cap_bytes`].
+/// 2. `nano_budget::disk_budget(wal_dir)` + `nano_budget::dir_usage_bytes(wal_dir)` via
+///    [`auto_wal_cap_bytes_for_budget`] (`clamp(min(25% of WAL FS, available + existing WAL), 256 MiB, 64 GiB)`).
 /// 3. Fallback to [`DEFAULT_MAX_WAL_BYTES`] (`2 GiB`) when filesystem capacity is unavailable.
 pub fn configured_max_wal_bytes_for_dir(wal_dir: &Path) -> u64 {
     if let Ok(raw) = std::env::var(MAX_WAL_BYTES_ENV) {
@@ -688,8 +709,9 @@ pub fn configured_max_wal_bytes_for_dir(wal_dir: &Path) -> u64 {
             }
         }
     }
+    let existing_wal_bytes = nano_budget::dir_usage_bytes(wal_dir);
     nano_budget::disk_budget(wal_dir)
-        .map(|d| d.wal_cap_bytes())
+        .map(|d| auto_wal_cap_bytes_for_budget(d, existing_wal_bytes))
         .unwrap_or(DEFAULT_MAX_WAL_BYTES)
 }
 /// Smallest usable WAL cap (R2 D5): two 64 MiB WAL files plus one largest frame (128 MiB). A
@@ -770,12 +792,20 @@ pub fn configured_sparse_promote_age_secs() -> u64 {
 /// Exclusive non-blocking OS advisory `flock` on `<data_dir>/manifest.lock` preventing
 /// split-brain manifest corruption between a running `serve` process and offline CLI commands
 /// (e.g. `nano-spool reparse`). Zero `unsafe`: uses stabilized `std::fs::File::try_lock`.
-struct ManifestExclusiveLock {
+pub(crate) struct ManifestExclusiveLock {
     file: File,
 }
 
+/// Outcome of probing `<data_dir>/manifest.lock` without masking fatal filesystem I/O errors.
+pub(crate) enum ManifestLockOutcome {
+    Acquired(ManifestExclusiveLock),
+    HeldByLiveProcess(PathBuf),
+}
+
 impl ManifestExclusiveLock {
-    fn try_acquire(data_dir: &Path, guidance: &str) -> Result<Self> {
+    /// Non-blocking acquire distinguishing live-process contention (`HeldByLiveProcess`) from
+    /// fatal filesystem errors (`EACCES`, `ENOSPC`, `EROFS`, etc., returned as `Err`).
+    pub(crate) fn try_acquire_status(data_dir: &Path) -> Result<ManifestLockOutcome> {
         fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
         let lock_path = data_dir.join(MANIFEST_LOCK_FILE_NAME);
@@ -787,16 +817,25 @@ impl ManifestExclusiveLock {
             .open(&lock_path)
             .with_context(|| format!("open manifest lock {}", lock_path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { file }),
+            Ok(()) => Ok(ManifestLockOutcome::Acquired(Self { file })),
             Err(std::fs::TryLockError::WouldBlock) => {
+                Ok(ManifestLockOutcome::HeldByLiveProcess(lock_path))
+            }
+            Err(std::fs::TryLockError::Error(err)) => Err(err).with_context(|| {
+                format!("acquire exclusive flock on {}", lock_path.display())
+            }),
+        }
+    }
+
+    pub(crate) fn try_acquire(data_dir: &Path, guidance: &str) -> Result<Self> {
+        match Self::try_acquire_status(data_dir)? {
+            ManifestLockOutcome::Acquired(lock) => Ok(lock),
+            ManifestLockOutcome::HeldByLiveProcess(lock_path) => {
                 bail!(
                     "{MANIFEST_LOCK_FILE_NAME} held by active serve process ({}); {guidance}",
                     lock_path.display()
                 );
             }
-            Err(std::fs::TryLockError::Error(err)) => Err(err).with_context(|| {
-                format!("acquire exclusive flock on {}", lock_path.display())
-            }),
         }
     }
 }
@@ -822,7 +861,9 @@ fn secs_to_ms_saturated(secs: u64) -> i64 {
 }
 
 const WAL_CHECKSUM_SEED: u64 = 0x5741_4C5F_4F43_5346; // "WAL_OCSF"
-const WAL_DEFAULT_ZSTD_LEVEL: i32 = 3;
+/// Zstd compression level for ephemeral local WAL frames (level 1 = fast compression with compact
+/// per-thread `ZSTD_CCtx`; WAL files are unlinked as soon as segments flush).
+const WAL_DEFAULT_ZSTD_LEVEL: i32 = 1;
 const WAL_DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_WAL_FRAME_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WAL_FRAME_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
@@ -976,13 +1017,27 @@ fn decode_wal_frame_records(compressed: &[u8], max_bytes: usize) -> Result<(Vec<
         inner: decoder.take((max_bytes as u64).saturating_add(1)),
         n: 0,
     };
-    let batch = {
+    let streamed = {
         let reader = std::io::BufReader::with_capacity(64 * 1024, &mut counting);
         let mut de = serde_json::Deserializer::from_reader(reader);
-        let batch = <Vec<OcsfRecord> as serde::Deserialize>::deserialize(&mut de)
-            .context("decode WAL frame JSON")?;
-        de.end().context("trailing bytes after WAL frame JSON")?;
-        batch
+        <Vec<OcsfRecord> as serde::Deserialize>::deserialize(&mut de).and_then(|batch| {
+            de.end()?;
+            Ok(batch)
+        })
+    };
+    let batch = match streamed {
+        Ok(batch) => batch,
+        Err(err) if crate::storage::json_depth::is_recursion_limit_error(&err) => {
+            // f014: v2.7.6 and older acknowledged events that serde refuses to read back.
+            // Those frames are rare, so only they pay for a whole-frame buffer.
+            let raw = crate::storage::zstd_decode_stream_with_cap(compressed, max_bytes)
+                .context("decompress deeply nested WAL frame")?;
+            let mut batch: Vec<OcsfRecord> = crate::storage::json_depth::from_stored_slice(&raw)
+                .context("decode deeply nested WAL frame JSON")?;
+            crate::storage::json_depth::limit_records_json_depth(&mut batch);
+            return Ok((batch, raw.len()));
+        }
+        Err(err) => return Err(err).context("decode WAL frame JSON"),
     };
     // Drain whatever the deserializer did not need, so the cap counts the whole stream.
     std::io::copy(&mut counting, &mut std::io::sink()).context("read zstd stream")?;
@@ -1115,7 +1170,6 @@ struct WalWriterInner {
     active_bytes: u64,
     active_frames: u64,
     max_file_bytes: u64,
-    zstd_level: i32,
     /// Number of unflushed in-flight batches referencing each WAL sequence number.
     pending_batches: BTreeMap<u64, usize>,
     /// Sealed WAL sequences (`< active_seq`) awaiting full flush before deletion.
@@ -1180,6 +1234,7 @@ struct FailedFlush {
     tenant_id: String,
     class_uid: u32,
     utc_day: i64,
+    flush_id: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1196,6 +1251,7 @@ fn requeue_failed_flush(
     tenant_id: String,
     class_uid: u32,
     utc_day: i64,
+    flush_id: Option<String>,
 ) -> bool {
     let cur_queued = queued_bytes.load(Ordering::Acquire);
     if cur_queued > 0 && cur_queued >= max_queued_bytes {
@@ -1240,6 +1296,7 @@ fn requeue_failed_flush(
                 tenant_id,
                 class_uid,
                 utc_day,
+                flush_id,
             }) {
                 pending.fetch_sub(1, Ordering::AcqRel);
                 queued_bytes.fetch_sub(est_bytes, Ordering::AcqRel);
@@ -1413,6 +1470,7 @@ impl Drop for FlushingResetGuard<'_> {
 /// durability without hitting the 1-mutex `~1,000 req/s` serial `fsync` wall.
 pub struct WalWriter {
     wal_dir: PathBuf,
+    zstd_level: i32,
     inner: Mutex<WalWriterInner>,
     group_commit: Mutex<WalGroupQueue>,
     group_cv: Condvar,
@@ -1473,6 +1531,7 @@ impl WalWriter {
 
         Ok(Self {
             wal_dir,
+            zstd_level: WAL_DEFAULT_ZSTD_LEVEL,
             inner: Mutex::new(WalWriterInner {
                 active_seq: next_seq,
                 active_path,
@@ -1480,7 +1539,6 @@ impl WalWriter {
                 active_bytes: 0,
                 active_frames: 0,
                 max_file_bytes: WAL_DEFAULT_MAX_FILE_BYTES,
-                zstd_level: WAL_DEFAULT_ZSTD_LEVEL,
                 pending_batches: BTreeMap::new(),
                 sealed_seqs: BTreeSet::new(),
                 file_sizes,
@@ -1542,12 +1600,9 @@ impl WalWriter {
         }
 
         // Perform JSON serialization, Zstd compression, and checksum OUTSIDE all WAL locks so
-        // concurrent HTTP ingest workers compress in parallel!
-        let zstd_level = self
-            .inner
-            .lock()
-            .map(|g| g.zstd_level)
-            .unwrap_or(WAL_DEFAULT_ZSTD_LEVEL);
+        // concurrent HTTP ingest workers compress in parallel while the group-commit leader runs
+        // `sync_data()`!
+        let zstd_level = self.zstd_level;
         let raw_json = serde_json::to_vec(records).context("serialize WAL batch")?;
         // R2: the reader refuses frames that decompress past MAX_WAL_FRAME_UNCOMPRESSED_BYTES, so
         // the writer must refuse them too. Otherwise an acked batch could never be replayed.
@@ -1558,8 +1613,8 @@ impl WalWriter {
                 MAX_WAL_FRAME_UNCOMPRESSED_BYTES
             );
         }
-        let compressed =
-            zstd::bulk::compress(&raw_json, zstd_level).context("zstd-compress WAL batch")?;
+        let compressed = crate::storage::zstd_pool::compress(&raw_json, zstd_level)
+            .context("zstd-compress WAL batch")?;
         if compressed.len() > MAX_WAL_FRAME_COMPRESSED_BYTES {
             bail!(
                 "WAL batch compressed size {} exceeds limit {}",
@@ -2825,6 +2880,10 @@ pub struct ManifestSegmentEntry {
     /// mirroring `SegmentFooter::parser_revisions` for O(1) manifest-level revision inspection.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parser_revisions: BTreeMap<u16, String>,
+    /// Stable exact-once hot-tail flush identifier (`NAN-6224`; `None` when hot-tail is disabled
+    /// or for compacted L1/L2 segments).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flush_id: Option<String>,
 }
 
 impl ManifestSegmentEntry {
@@ -2845,7 +2904,14 @@ impl ManifestSegmentEntry {
             source_type_names: meta.source_type_names.clone(),
             cold_uri: None,
             parser_revisions: BTreeMap::new(),
+            flush_id: None,
         }
+    }
+
+    /// Attach a stable exact-once hot-tail `flush_id` (`NAN-6224`).
+    pub fn with_flush_id(mut self, flush_id: Option<String>) -> Self {
+        self.flush_id = flush_id;
+        self
     }
 
     /// Attach per-segment parser revisions filtered to the `source_type_ids` present in this
@@ -2958,13 +3024,14 @@ pub struct ColdTierManifestState {
 }
 
 impl ColdTierManifestState {
+    /// Copy where and when the cold tier stores data. NOT the retention: an admin can change that
+    /// while a cycle with an older copy of `cfg` is still running (NAN-6368).
     pub fn apply_config(&mut self, cfg: &ColdTierConfig) {
         self.provider = cfg.provider;
         self.endpoint = cfg.effective_endpoint();
         self.bucket = cfg.bucket.clone();
         self.prefix = cfg.prefix.clone();
         self.hot_days = cfg.hot_days;
-        self.retention_days = cfg.retention_days;
     }
 }
 
@@ -3009,6 +3076,11 @@ pub struct SegmentManifest {
     /// already-committed WAL batches. Automatically pruned on checkpoint once the WAL file is gone.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub committed_wal_batches: BTreeMap<u64, BTreeSet<u64>>,
+    /// Recently committed hot-tail `(flush_id, committed_at_ms)` pairs (`NAN-6224`) retained for
+    /// 15 minutes so L0->L1->L2 compaction within the 60s hot-tail grace window never loses
+    /// exact-once dedup awareness.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_committed_flush_ids: Vec<(String, i64)>,
 }
 
 impl Default for SegmentManifest {
@@ -3262,6 +3334,7 @@ impl SegmentManifest {
             cold_segments: Vec::new(),
             cold_tier: ColdTierManifestState::default(),
             committed_wal_batches: BTreeMap::new(),
+            recent_committed_flush_ids: Vec::new(),
         }
     }
 
@@ -3347,6 +3420,17 @@ impl SegmentManifest {
                     }
                 }
                 self.segments.push(entry.clone());
+                if let Some(ref fid) = entry.flush_id {
+                    let cutoff = delta.updated_at_ms.saturating_sub(15 * 60 * 1_000);
+                    self.recent_committed_flush_ids
+                        .retain(|(existing, ts)| *ts >= cutoff && existing != fid);
+                    self.recent_committed_flush_ids
+                        .push((fid.clone(), delta.updated_at_ms));
+                    if self.recent_committed_flush_ids.len() > 16_384 {
+                        let excess = self.recent_committed_flush_ids.len() - 16_384;
+                        self.recent_committed_flush_ids.drain(..excess);
+                    }
+                }
                 if let Some(pf) = prevalence_file {
                     self.prevalence_snapshot_file = Some(pf.clone());
                 }
@@ -3655,7 +3739,7 @@ impl SegmentManifest {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     tracing::warn!(
-                        "failed to remove checkpointed manifest delta log {}: {e}",
+                        "failed to remove checkpointed manifest delta log {}: {e:#}",
                         deltas_path.display()
                     );
                 }
@@ -3728,7 +3812,7 @@ impl SegmentManifest {
     }
 }
 
-fn detect_prevalence_file(data_dir: &Path) -> Option<String> {
+pub(crate) fn detect_prevalence_file(data_dir: &Path) -> Option<String> {
     for candidate in [PREVALENCE_SNAPSHOT_FILE_NAME, PREVALENCE_SNAPSHOT_ALT_FILE_NAME] {
         if data_dir.join(candidate).is_file() {
             return Some(candidate.to_string());
@@ -5276,6 +5360,7 @@ impl ManifestCoordinator {
             .map_err(|_| anyhow!("ManifestCoordinator mutex poisoned"))?;
         let mut next_state = guard.cold_tier.clone();
         next_state.apply_config(cold_cfg);
+        next_state.retention_days = cold_cfg.retention_days;
         if next_state == guard.cold_tier {
             return Ok(guard.generation);
         }
@@ -5524,6 +5609,18 @@ impl PrevalenceIndexedEntry {
         self.source_type_ids
             .iter()
             .any(|&id| u16::try_from(id).is_ok_and(|id16| rbac.allows(id16)))
+    }
+
+    /// Returns `true` only when EVERY source that contributed to `record` is permitted under
+    /// `rbac`. `record` is added up over all of them, so this (not [`Self::allows_rbac`]) is the
+    /// condition for showing its counts and times to a restricted caller.
+    #[inline]
+    pub fn fully_allowed_by_rbac(&self, rbac: &RbacScope) -> bool {
+        !self.source_type_ids.is_empty()
+            && self
+                .source_type_ids
+                .iter()
+                .all(|&id| u16::try_from(id).is_ok_and(|id16| rbac.allows(id16)))
     }
 }
 
@@ -6051,7 +6148,7 @@ fn encode_prevalence_snapshot_with_budget_bytes(
                 decode_cap
             );
         }
-        return zstd::bulk::compress(&raw, PREVALENCE_ZSTD_LEVEL)
+        return crate::storage::zstd_pool::compress(&raw, PREVALENCE_ZSTD_LEVEL)
             .context("zstd-compress PrevalenceSnapshot");
     }
 
@@ -6128,9 +6225,9 @@ fn encode_prevalence_snapshot_with_budget_bytes(
         );
     }
 
-    let mut compressed = zstd::bulk::compress(&raw, PREVALENCE_ZSTD_LEVEL)
+    let mut compressed = crate::storage::zstd_pool::compress(&raw, PREVALENCE_ZSTD_LEVEL)
         .context("zstd-compress legacy PrevalenceSnapshot")?;
-    let ext_zstd = zstd::bulk::compress(&ext_raw, PREVALENCE_ZSTD_LEVEL)
+    let ext_zstd = crate::storage::zstd_pool::compress(&ext_raw, PREVALENCE_ZSTD_LEVEL)
         .context("zstd-compress PrevalenceSnapshotExtV261")?;
     let ext_cksum = xxhash_rust::xxh3::xxh3_64(&ext_zstd);
     let skippable_body_len = u32::try_from(8usize.saturating_add(8).saturating_add(ext_zstd.len()))
@@ -6197,7 +6294,7 @@ pub fn save_prevalence_builder_state(
 
 /// Read `<dir>/prevalence.snap.state` (`None` when absent, unreadable or over the size cap; a
 /// bad state only costs the lossless seed, the snapshot fallback still applies).
-fn read_prevalence_builder_state(dir: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_prevalence_builder_state(dir: &Path) -> Option<Vec<u8>> {
     let path = dir.join(prevalence_state_file_name());
     let max_state_bytes = nano_budget::RuntimeResourceBudget::detect()
         .prevalence_builder_state_max_bytes()
@@ -6599,6 +6696,11 @@ pub struct LiveSegmentSchema {
     /// True iff every stripe proves `unmapped_tail` is absent or 100% null (`null_count == Some(row_count)`).
     /// False on legacy segments without `unmapped_tail` null-count metadata (fail-closed).
     pub unmapped_tail_all_null: bool,
+    /// True iff the segment has scalar column `metadata.log_source` AND every non-empty stripe
+    /// proves `metadata.log_source` is a non-polymorphic UTF-8 string column with `null_count == Some(0)`.
+    /// False on legacy segments lacking `null_count` metadata or multi-stripe segments where any
+    /// non-empty stripe omits or has NULL `metadata.log_source` (fail-closed, `NAN-6193`).
+    pub all_stripes_non_null_string_metadata_log_source: bool,
 }
 
 impl LiveSegmentSchema {
@@ -6617,6 +6719,22 @@ impl LiveSegmentSchema {
                 .get(UNMAPPED_TAIL_COLUMN)
                 .is_none_or(|c| c.null_count == Some(s.row_count))
         });
+        let all_stripes_non_null_string_metadata_log_source = reader
+            .scalar_columns()
+            .iter()
+            .any(|c| c == "metadata.log_source")
+            && reader
+                .col_dtype_masks()
+                .get("metadata.log_source")
+                .is_none_or(|&m| m == crate::storage::reader::DTYPE_BIT_STRING)
+            && reader.footer().stripes.iter().all(|s| {
+                s.row_count == 0
+                    || s.columns.get("metadata.log_source").is_some_and(|c| {
+                        c.dtype == crate::storage::dremel::ColumnDtype::String
+                            && !c.is_polymorphic
+                            && c.null_count == Some(0)
+                    })
+            });
         Self {
             stripe_columns,
             scalar_columns: reader.scalar_columns().to_vec(),
@@ -6625,6 +6743,7 @@ impl LiveSegmentSchema {
             col_dtype_masks: reader.col_dtype_masks().clone(),
             array_leaf_dtype_masks: reader.array_leaf_dtype_masks().clone(),
             unmapped_tail_all_null,
+            all_stripes_non_null_string_metadata_log_source,
         }
     }
 
@@ -6640,6 +6759,7 @@ impl LiveSegmentSchema {
         self.shredded_unmapped_paths.hash(&mut h);
         self.array_paths.hash(&mut h);
         self.unmapped_tail_all_null.hash(&mut h);
+        self.all_stripes_non_null_string_metadata_log_source.hash(&mut h);
         let mut sorted_cols: Vec<(&String, &u8)> = self.col_dtype_masks.iter().collect();
         sorted_cols.sort_unstable_by(|a, b| a.0.cmp(b.0));
         for (k, v) in sorted_cols {
@@ -7243,6 +7363,19 @@ impl LiveSegment {
             expected_sha256: reader.expected_sha256(),
             source: LiveSegmentSource::Resident(reader),
         })
+    }
+
+    /// Estimated heap footprint of this `LiveSegment` handle (including resident `SegmentReader`
+    /// metadata, stripe indexes, dictionaries, and bloom/zone-map filters; excludes raw `.seg`
+    /// backing bytes accounted separately by `HotTailChunk`, Fable P2-2).
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let reader_bytes = match &self.source {
+            LiveSegmentSource::Resident(reader) => reader.estimated_heap_bytes(),
+            _ => 0,
+        };
+        std::mem::size_of::<Self>()
+            .saturating_add(self.file_name.capacity())
+            .saturating_add(reader_bytes)
     }
 
     /// Allocate a private (`0600` on Unix) unique temporary `.seg` path directly inside `base`.
@@ -7989,6 +8122,9 @@ pub struct LiveStoreSnapshot {
     pub prevalence_index: Option<Arc<PrevalenceSnapshotIndex>>,
     pub entity_directory: Option<Arc<EntityDirectorySnapshot>>,
     pub total_rows: u64,
+    /// Active & recently-compacted committed hot-tail `flush_id`s present in this snapshot
+    /// (`NAN-6224`; empty when hot-tail is unused).
+    pub committed_flush_ids: Arc<HashSet<String>>,
 }
 
 impl LiveStoreSnapshot {
@@ -8633,6 +8769,9 @@ pub struct LiveOcsfStore {
     /// Lightweight manifest metadata for currently quarantined or missing `.seg` files so search
     /// warnings can filter by RBAC/tenant/class/window directly from RAM without re-reading disk.
     unavailable_manifest_entries: ArcSwap<Vec<ManifestSegmentEntry>>,
+    /// Wall-clock timestamp (`Unix ms`) of the most recent successful `refresh_if_changed()` sync
+    /// (`0` until synced; used by hot-tail `epoch_reset_sync_at_ms` fencing on Single-VM, Fable P2-1).
+    last_synced_at_ms: std::sync::atomic::AtomicI64,
 }
 
 impl std::fmt::Debug for LiveOcsfStore {
@@ -8763,6 +8902,7 @@ impl LiveOcsfStore {
                 prevalence_index: None,
                 entity_directory: None,
                 total_rows: 0,
+                committed_flush_ids: Arc::new(HashSet::new()),
             }),
             manifest_entries: ArcSwap::from_pointee(Vec::new()),
             segments_over_cache_cap_warned: AtomicU64::new(0),
@@ -8794,6 +8934,7 @@ impl LiveOcsfStore {
             missing_segments_count: AtomicUsize::new(0),
             missing_segments: Mutex::new(BTreeSet::new()),
             unavailable_manifest_entries: ArcSwap::from_pointee(Vec::new()),
+            last_synced_at_ms: std::sync::atomic::AtomicI64::new(0),
         };
 
         let _ = store.refresh_if_changed()?;
@@ -9118,6 +9259,12 @@ impl LiveOcsfStore {
         self.data_dir.join("cold_cache")
     }
 
+    /// Wall-clock timestamp (`Unix ms`) of the most recent successful `refresh_if_changed()` disk
+    /// sync (`0` if never synced; used by hot-tail `epoch_reset_sync_at_ms` fencing, Fable P2-1).
+    pub fn last_synced_at_ms(&self) -> i64 {
+        self.last_synced_at_ms.load(Ordering::Acquire)
+    }
+
     /// Cheap `stat()` / generation check on `<data_dir>/manifest.json` (or `.seg` directory listing
     /// fallback if `manifest.json` does not exist yet).
     ///
@@ -9127,6 +9274,12 @@ impl LiveOcsfStore {
     ///
     /// Returns `Ok(true)` if the snapshot changed, `Ok(false)` on fast no-op.
     pub fn refresh_if_changed(&self) -> Result<bool> {
+        let changed = self.refresh_if_changed_inner()?;
+        self.last_synced_at_ms.store(now_ms(), Ordering::Release);
+        Ok(changed)
+    }
+
+    fn refresh_if_changed_inner(&self) -> Result<bool> {
         let mut state = self
             .refresh_state
             .lock()
@@ -9139,11 +9292,16 @@ impl LiveOcsfStore {
         if m_fp.is_some() || d_fp.is_some() {
             // Fast path: manifest checkpoint, delta log, prevalence file, AND entity_dir.snap
             // unchanged -> ~5 µs no-op!
-            let prev_unchanged = match &state.prevalence_file {
-                Some((pf_name, old_fp)) => {
-                    stat_fingerprint(&self.data_dir.join(pf_name)) == Some(*old_fp)
+            let fast_prev_name = detect_prevalence_file(&self.data_dir);
+            let fast_prev_fp = fast_prev_name
+                .as_deref()
+                .and_then(|n| stat_fingerprint(&self.data_dir.join(n)));
+            let prev_unchanged = match (&state.prevalence_file, &fast_prev_name, fast_prev_fp) {
+                (Some((old_n, old_fp)), Some(new_n), Some(new_fp)) => {
+                    old_n == new_n && *old_fp == new_fp
                 }
-                None => true,
+                (None, None, _) | (None, Some(_), None) => true,
+                _ => false,
             };
             let fast_ed_name = detect_entity_directory_file(&self.data_dir);
             let fast_ed_fp = fast_ed_name
@@ -9518,6 +9676,15 @@ impl LiveOcsfStore {
                 stats.hot_rows = hot_rows;
                 stats.hot_bytes = hot_bytes;
                 let total_rows = hot_rows.saturating_add(stats.cold_rows);
+                let mut committed_fids: HashSet<String> = HashSet::new();
+                for seg in &manifest.segments {
+                    if let Some(ref fid) = seg.flush_id {
+                        committed_fids.insert(fid.clone());
+                    }
+                }
+                for (fid, _) in &manifest.recent_committed_flush_ids {
+                    committed_fids.insert(fid.clone());
+                }
                 let new_snap = Arc::new(LiveStoreSnapshot {
                     generation: manifest.generation,
                     segments,
@@ -9528,6 +9695,7 @@ impl LiveOcsfStore {
                     prevalence_index: state.prevalence_index.clone(),
                     entity_directory: state.entity_directory.clone(),
                     total_rows,
+                    committed_flush_ids: Arc::new(committed_fids),
                 });
 
                 self.manifest_entries.store(Arc::new(healthy_entries));
@@ -9803,6 +9971,7 @@ impl LiveOcsfStore {
             prevalence_index: state.prevalence_index.clone(),
             entity_directory: state.entity_directory.clone(),
             total_rows,
+            committed_flush_ids: Arc::new(HashSet::new()),
         });
 
         let removed_files = self.reader_cache.retain_active(&active_file_set);
@@ -10174,7 +10343,39 @@ pub struct GdprPurgeReport {
     pub old_segments_unlinked: usize,
     pub rewritten_segment_ids: Vec<String>,
     pub removed_segment_ids: Vec<String>,
+    /// Rows left in place because a match could be someone else (NAN-6332), and the segments
+    /// that hold them.
+    #[serde(default)]
+    pub rows_unclear: u64,
+    #[serde(default)]
+    pub unclear_segment_ids: Vec<String>,
+    /// The same for values of the prevalence and entity summaries. A value that is in more than
+    /// one summary counts more than once.
+    #[serde(default)]
+    pub values_unclear: u64,
     pub errors: Vec<String>,
+}
+
+impl GdprPurgeReport {
+    /// Record `rows` unclear rows of one segment.
+    pub(crate) fn note_unclear(&mut self, segment_id: &str, rows: u64) {
+        if rows > 0 {
+            self.rows_unclear = self.rows_unclear.saturating_add(rows);
+            self.unclear_segment_ids.push(segment_id.to_string());
+        }
+    }
+
+    /// Tell the operator what was left. Only counts and segment IDs, never the matched text.
+    pub(crate) fn log_unclear(&self) {
+        if self.rows_unclear + self.values_unclear > 0 {
+            tracing::warn!(
+                rows = self.rows_unclear,
+                values = self.values_unclear,
+                segments = ?self.unclear_segment_ids,
+                "GDPR erasure left possible matches in place because they could be another person; review them by hand"
+            );
+        }
+    }
 }
 
 /// Normalized subject digest used on disk: lowercase hex SHA-256 of [`gdpr_fold`] of the
@@ -10601,47 +10802,63 @@ impl HashedSubjects {
     }
 }
 
-/// Byte spans `(start, end)` of token-bounded slices of `hay_lower` whose SHA-256 is one of the
-/// hashed subjects (round 3 #7: the on-disk rules carry no plaintext). Longest match first, no
-/// overlaps; the same token rule as [`token_match_offsets`].
-fn hash_token_spans(hay_lower: &str, subjects: &HashedSubjects) -> Vec<(usize, usize)> {
+/// Byte spans `(start, end)` of the slices of `hay_lower` that are certainly one of the hashed
+/// subjects (round 3 #7: the on-disk rules carry no plaintext), longest match first, no overlaps;
+/// the same rule as [`token_matches`]. The flag tells whether an unclear match was left out.
+fn hash_token_spans(hay_lower: &str, subjects: &HashedSubjects) -> (Vec<(usize, usize)>, bool) {
     let mut out = Vec::new();
+    let mut unclear = false;
     if subjects.is_empty() || subjects.lens.is_empty() {
-        return out;
+        return (out, unclear);
     }
-    let b = hay_lower.as_bytes();
+    // `alice%40corp.local` is the other raw spelling of an email address.
+    let encoded_at = hay_lower.contains("%40");
     let mut s = 0usize;
-    while s < b.len() {
-        let mut advanced = false;
-        let start_kind = if hay_lower.is_char_boundary(s) { subject_start_kind(b, s) } else { None };
-        if let Some(after_joiner) = start_kind {
-            for &len in subjects.lens.iter().rev() {
+    'scan: while s < hay_lower.len() {
+        if hay_lower.is_char_boundary(s) && !inside_ascii_word(hay_lower, s) {
+            let spellings = subjects.lens.iter().rev().flat_map(|&len| {
+                [(len, false), (len + 2, true)].into_iter().take(if encoded_at { 2 } else { 1 })
+            });
+            for (len, encoded) in spellings {
                 let e = s + len;
-                if len == 0 || e > b.len() || !hay_lower.is_char_boundary(e) {
+                if len == 0 || e > hay_lower.len() || !hay_lower.is_char_boundary(e) {
                     continue;
                 }
-                let slice = &b[s..e];
-                if !subject_starts_at_ipv6_safe(b, s, slice)
-                    || !subject_ends_at_slice(b, e, slice)
-                {
+                let text = &hay_lower[s..e];
+                if encoded && (text.contains('@') || text.matches("%40").count() != 1) {
                     continue;
                 }
-                if after_joiner && !is_compound_subject(slice) {
+                let fit = subject_fit(hay_lower, s, e);
+                if fit == Fit::No || (fit == Fit::Unclear && unclear) {
                     continue;
                 }
-                if subjects.contains(&hex_encode(&sha256(&b[s..e]))) {
-                    out.push((s, e));
-                    s = e;
-                    advanced = true;
-                    break;
+                let hash = if encoded {
+                    sha256(text.replacen("%40", "@", 1).as_bytes())
+                } else {
+                    sha256(text.as_bytes())
+                };
+                if subjects.contains(&hex_encode(&hash)) {
+                    if fit == Fit::Exact {
+                        out.push((s, e));
+                        s = e;
+                        continue 'scan;
+                    }
+                    unclear = true;
                 }
             }
         }
-        if !advanced {
-            s += 1;
-        }
+        s += 1;
     }
-    out
+    (out, unclear)
+}
+
+/// [`Fit`] of the best hashed subject inside `hay_lower`.
+fn hash_token_fit(hay_lower: &str, subjects: &HashedSubjects) -> Fit {
+    match hash_token_spans(hay_lower, subjects) {
+        (spans, _) if !spans.is_empty() => Fit::Exact,
+        (_, true) => Fit::Unclear,
+        _ => Fit::No,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -10689,93 +10906,88 @@ impl TenantGdprMatcher {
                 }
             }
         }
-        folded_hit(val, &lowered, values_lower, hashes, true)
+        folded_fit(val, &lowered, values_lower, hashes) == Fit::Exact
     }
 
+    /// How well the best erased subject inside the text `val` fits.
     #[inline]
-    fn matches_text_value(
-        val: &str,
-        values_lower: &[String],
-        hashes: &HashedSubjects,
-    ) -> bool {
+    fn text_fit(val: &str, values_lower: &[String], hashes: &HashedSubjects) -> Fit {
         if val.is_empty() {
-            return false;
+            return Fit::No;
         }
         let lowered = val.to_ascii_lowercase();
-        if values_lower
-            .iter()
-            .any(|needle| contains_token_ascii_ci(&lowered, needle))
-        {
-            return true;
+        let mut fit = best_fit(values_lower.iter().map(|needle| token_fit(&lowered, needle)));
+        if fit == Fit::Exact {
+            return fit;
         }
         if !hashes.is_empty() {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                if hashes.contains(&trimmed.to_ascii_lowercase()) {
-                    return true;
-                }
-                let h_raw = hex_encode(&sha256(trimmed.as_bytes()));
-                if hashes.contains(&h_raw) {
-                    return true;
-                }
                 let t_low = trimmed.to_ascii_lowercase();
-                if t_low != trimmed {
-                    let h_low = hex_encode(&sha256(t_low.as_bytes()));
-                    if hashes.contains(&h_low) {
-                        return true;
-                    }
+                if hashes.contains(&t_low)
+                    || hashes.contains(&hex_encode(&sha256(trimmed.as_bytes())))
+                    || (t_low != trimmed && hashes.contains(&hex_encode(&sha256(t_low.as_bytes()))))
+                {
+                    return Fit::Exact;
                 }
             }
             // Round 3 #7: a hashed subject inside text (message, cmd_line, raw_data, ...).
-            if !hash_token_spans(&lowered, hashes).is_empty() {
-                return true;
+            fit = fit.max(hash_token_fit(&lowered, hashes));
+            if fit == Fit::Exact {
+                return fit;
             }
         }
-        folded_hit(val, &lowered, values_lower, hashes, false)
+        fit.max(folded_fit(val, &lowered, values_lower, hashes))
     }
 
-    fn matches_unmapped_value(
-        val: &Value,
-        values_lower: &[String],
-        hashes: &HashedSubjects,
-    ) -> bool {
+    /// [`Self::text_fit`] of the best leaf or object key of `val`.
+    fn json_fit(val: &Value, values_lower: &[String], hashes: &HashedSubjects) -> Fit {
         match val {
-            Value::String(s) => Self::matches_text_value(s, values_lower, hashes),
-            Value::Array(items) => items
-                .iter()
-                .any(|item| Self::matches_unmapped_value(item, values_lower, hashes)),
+            Value::String(s) => Self::text_fit(s, values_lower, hashes),
+            Value::Array(items) => {
+                best_fit(items.iter().map(|item| Self::json_fit(item, values_lower, hashes)))
+            }
             // R3-a3-3: the subject can also be an object key or a number.
-            Value::Object(map) => map.iter().any(|(k, v)| {
-                Self::matches_text_value(k, values_lower, hashes)
-                    || Self::matches_unmapped_value(v, values_lower, hashes)
-            }),
-            Value::Number(n) => Self::matches_identity_value(&n.to_string(), values_lower, hashes),
-            _ => false,
+            Value::Object(map) => best_fit(map.iter().map(|(k, v)| {
+                match Self::text_fit(k, values_lower, hashes) {
+                    Fit::Exact => Fit::Exact,
+                    fit => fit.max(Self::json_fit(v, values_lower, hashes)),
+                }
+            })),
+            Value::Number(n) if Self::matches_identity_value(&n.to_string(), values_lower, hashes) => {
+                Fit::Exact
+            }
+            _ => Fit::No,
         }
     }
 
-    fn should_drop_record(&self, rec: &OcsfRecord) -> bool {
+    /// How well `rec` fits the subjects whose rows are deleted.
+    fn drop_fit(&self, rec: &OcsfRecord) -> Fit {
         if self.drop_values_lower.is_empty() && self.drop_hashes.is_empty() {
-            return false;
+            return Fit::No;
         }
         let Some(root) = rec.payload.as_object() else {
-            return false;
+            return Fit::No;
         };
         for path in GDPR_IDENTITY_PATHS {
             if let Some(s) = lookup_nested_str(root, path) {
                 if Self::matches_identity_value(s, &self.drop_values_lower, &self.drop_hashes) {
-                    return true;
+                    return Fit::Exact;
                 }
             }
         }
         // R2 B3: the subject can sit in any field (`device.ip`, `email.from`,
         // `observables[].value`, `process.cmd_line`, ...), so check every string leaf, not only
         // the identity list, `raw_data`, `message` and `unmapped`.
-        root.values()
-            .any(|v| Self::matches_unmapped_value(v, &self.drop_values_lower, &self.drop_hashes))
+        best_fit(
+            root.values()
+                .map(|v| Self::json_fit(v, &self.drop_values_lower, &self.drop_hashes)),
+        )
     }
 
-    fn redact_record(&self, rec: &mut OcsfRecord) -> bool {
+    /// Redact the erased subjects in `rec`. True when changed; `unclear` is set when a match that
+    /// could be someone else was left in place.
+    fn redact_record(&self, rec: &mut OcsfRecord, unclear: &mut bool) -> bool {
         if self.redact_values_lower.is_empty() && self.redact_hashes.is_empty() {
             return false;
         }
@@ -10818,7 +11030,7 @@ impl TenantGdprMatcher {
         // R2 B3: scrub every string leaf of the event, not only `raw_data`, `message` and
         // `unmapped`.
         for v in root.values_mut() {
-            if scrub_unmapped_in_place(v, &all_needles, &self.redact_hashes) {
+            if scrub_unmapped_in_place(v, &all_needles, &self.redact_hashes, unclear) {
                 changed = true;
             }
         }
@@ -10832,34 +11044,27 @@ impl TenantGdprMatcher {
     }
 }
 
-/// R3-a3-3: the subject in an encoded or differently normalized form (percent-encoding, JSON
-/// escapes, Unicode case / NFD, IPv6 spelling, doubled spaces). Compares the [`gdpr_fold`] of
-/// `val` against folded plaintext needles and hashed subjects; `whole` matches the whole value
-/// (identity fields), otherwise any token-bounded slice.
-fn folded_hit(
-    val: &str,
-    lowered: &str,
-    values_lower: &[String],
-    hashes: &HashedSubjects,
-    whole: bool,
-) -> bool {
+/// Subjects that show only after decoding (`%XX`, JSON escapes, other Unicode forms, an IPv6
+/// address inside text written another way). Such a match is unclear (NAN-6332). Only a value
+/// that is, as a whole, the same IPv6 address in another notation is certain.
+fn folded_fit(val: &str, lowered: &str, values_lower: &[String], hashes: &HashedSubjects) -> Fit {
     let folded = match gdpr_fold_need(val) {
-        None => return false,
+        None => return Fit::No,
         Some(false) => gdpr_collapse_ws_lower(val),
         Some(true) => gdpr_fold(val),
     };
     if folded.is_empty() || folded == lowered.trim() {
-        return false;
+        return Fit::No;
     }
-    if values_lower.iter().any(|needle| {
-        let n = gdpr_fold(needle);
-        !n.is_empty() && if whole { folded == n } else { contains_token_ascii_ci(&folded, &n) }
-    }) {
-        return true;
+    let whole = hashes.contains(&hex_encode(&sha256(folded.as_bytes())))
+        || values_lower.iter().any(|needle| gdpr_fold(needle) == folded);
+    if whole {
+        let same_address = val.trim().parse::<std::net::Ipv6Addr>().is_ok();
+        return if same_address { Fit::Exact } else { Fit::Unclear };
     }
-    !hashes.is_empty()
-        && (hashes.contains(&hex_encode(&sha256(folded.as_bytes())))
-            || (!whole && !hash_token_spans(&folded, hashes).is_empty()))
+    best_fit(values_lower.iter().map(|needle| token_fit(&folded, &gdpr_fold(needle))))
+        .max(hash_token_fit(&folded, hashes))
+        .min(Fit::Unclear)
 }
 
 /// How much of [`gdpr_fold`] `val` needs: `None` when folding cannot change its trimmed ASCII
@@ -10929,125 +11134,80 @@ fn lookup_nested_str_mut<'a>(
     }
 }
 
-/// Characters that join name parts into one identifier when a letter or digit follows
-/// (`john.smith`, `john-pc`, `john@corp`). R3-a3-6: erasing user `john` must not rewrite
-/// `john.smith@corp.example`; a sentence-ending `john.` still matches. Before a match the same
-/// joiners only block a plain-word subject (see [`is_compound_subject`]).
-#[inline]
-fn is_identifier_joiner(c: u8) -> bool {
-    matches!(c, b'.' | b'-' | b'@')
-}
-
-#[inline]
-fn is_word_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
-
-/// A compound subject (an email, an FQDN, an IP: it contains `@`, `.` or `:`) is specific
-/// enough to match after a joiner (`laptop-of-jdoe@corp.example`); a plain word is not
-/// (`smith.john` is not the user `john`).
-#[inline]
-fn is_compound_subject(slice: &[u8]) -> bool {
-    slice.iter().any(|c| matches!(c, b'@' | b'.' | b':'))
-}
-
-/// Where a subject match may start at byte `s` of `b`: `None` inside a word; `Some(true)` after
-/// a joiner that follows a word (only a compound subject may start there); `Some(false)` at a
-/// plain boundary.
-#[inline]
-fn subject_start_kind(b: &[u8], s: usize) -> Option<bool> {
-    if s == 0 {
-        return Some(false);
-    }
-    let prev = b[s - 1];
-    if is_word_byte(prev) {
-        return None;
-    }
-    Some(is_identifier_joiner(prev) && s >= 2 && is_word_byte(b[s - 2]))
-}
-
-/// Carbon-17 P2-12: when the matched slice looks like an IPv6 literal (contains `:`), prevent
-/// partial IPv6 matches (e.g. `2001:db8::1` matching inside `2001:db8::1:abcd` or `1::2` matching
-/// inside `2001:0:1::2`).
-#[inline]
-fn subject_starts_at_ipv6_safe(b: &[u8], s: usize, slice: &[u8]) -> bool {
-    if s > 0 && slice.contains(&b':') && b[s - 1] == b':' {
-        if s >= 2 && (b[s - 2].is_ascii_hexdigit() || b[s - 2] == b':') {
-            return false;
-        }
-    }
-    true
-}
-
-#[inline]
-fn subject_starts_at(b: &[u8], s: usize, slice: &[u8]) -> bool {
-    if !subject_starts_at_ipv6_safe(b, s, slice) {
-        return false;
-    }
-    match subject_start_kind(b, s) {
-        None => false,
-        Some(false) => true,
-        Some(true) => is_compound_subject(slice),
-    }
-}
-
-/// A subject match may end at byte `e` of `b` (end of text, or the next character neither
-/// continues a word nor joins another name part — including `:` continuations on IPv6 subjects).
-#[inline]
-fn subject_ends_at_slice(b: &[u8], e: usize, slice: &[u8]) -> bool {
-    if slice.contains(&b':') && b.get(e) == Some(&b':') {
-        if b.get(e + 1)
-            .is_some_and(|&n| n.is_ascii_hexdigit() || n == b':')
-        {
-            return false;
-        }
-    }
-    subject_ends_at(b, e)
-}
-
-#[inline]
-fn subject_ends_at(b: &[u8], e: usize) -> bool {
-    match b.get(e) {
-        None => true,
-        Some(&c) if is_word_byte(c) => false,
-        Some(&c) if is_identifier_joiner(c) => !b.get(e + 1).is_some_and(|&n| is_word_byte(n)),
-        Some(_) => true,
-    }
-}
-
-/// Byte offsets of `needle_lower` in `hay_lower` where the match is a whole token (R2 review
-/// P0-3: plain substring matching made `10.0.0.1` erase `10.0.0.10` and `dan` erase
-/// `standard`).
-fn token_match_offsets(hay_lower: &str, needle_lower: &str) -> Vec<usize> {
-    let hb = hay_lower.as_bytes();
-    let nb = needle_lower.as_bytes();
+/// Every place where `needle_lower` stands in `hay_lower`, and how well it fits there (R2 review
+/// P0-3: plain substring matching made `10.0.0.1` erase `10.0.0.10` and `dan` erase `standard`).
+fn token_matches<'a>(
+    hay_lower: &'a str,
+    needle_lower: &'a str,
+) -> impl Iterator<Item = (usize, Fit)> + 'a {
     hay_lower
         .match_indices(needle_lower)
-        .map(|(i, _)| i)
-        .filter(|&i| {
-            let end = i + needle_lower.len();
-            subject_starts_at(hb, i, nb) && subject_ends_at_slice(hb, end, nb)
-        })
-        .collect()
+        .filter(|_| !needle_lower.is_empty())
+        .map(|(i, m)| (i, subject_fit(hay_lower, i, i + m.len())))
 }
 
-fn contains_token_ascii_ci(hay_lower: &str, needle_lower: &str) -> bool {
-    !needle_lower.is_empty() && !token_match_offsets(hay_lower, needle_lower).is_empty()
+fn token_fit(hay_lower: &str, needle_lower: &str) -> Fit {
+    let fit = best_fit(token_matches(hay_lower, needle_lower).map(|(_, fit)| fit));
+    match url_spelling(needle_lower) {
+        Some(url) if fit != Fit::Exact => {
+            fit.max(best_fit(token_matches(hay_lower, &url).map(|(_, fit)| fit)))
+        }
+        _ => fit,
+    }
+}
+
+/// `alice%40corp.local`: the one other raw spelling of an email address that is certain.
+fn url_spelling(needle_lower: &str) -> Option<String> {
+    needle_lower.contains('@').then(|| needle_lower.replace('@', "%40"))
+}
+
+/// What the rules decide for one text, with the plain subject or only its hash.
+#[cfg(test)]
+pub(crate) fn gdpr_text_fit_for_tests(subject: &str, text: &str, hashed: bool) -> Fit {
+    let rule = GdprErasureRule {
+        rule_id: String::new(),
+        tenant_id: "t".into(),
+        subject_values: vec![subject.into()],
+        subject_hashes: Vec::new(),
+        subject_lengths: Vec::new(),
+        created_at_ms: 0,
+        mode: GdprErasureMode::DropMatchingRows,
+        subject_hash_alg: None,
+    };
+    let compiled = CompiledGdprRules::compile(&[if hashed { rule.to_persisted() } else { rule }]);
+    let m = &compiled.by_tenant["t"][0];
+    let fit = TenantGdprMatcher::text_fit(text, &m.drop_values_lower, &m.drop_hashes);
+    // A redaction must decide the same.
+    let (mut target, mut unclear) = (text.to_string(), false);
+    let needles: Vec<&str> = m.drop_values_lower.iter().map(String::as_str).collect();
+    let changed = scrub_string_in_place(&mut target, &needles, &m.drop_hashes, &mut unclear);
+    assert_eq!(changed, fit == Fit::Exact, "{subject:?} in {text:?}: redaction");
+    assert!(changed || unclear == (fit == Fit::Unclear), "{subject:?} in {text:?}: count");
+    fit
 }
 
 /// UTF-8-safe ASCII case-insensitive replacement of all non-overlapping occurrences of `needle_lower`
-/// (must already be ASCII-lowercased and non-empty). Returns `Some(replaced)` iff >= 1 hit occurred.
+/// (must already be ASCII-lowercased and non-empty). Returns `Some(replaced)` iff >= 1 hit occurred;
+/// sets `unclear` when a match that could be someone else stays.
 fn replace_ascii_case_insensitive(
     haystack: &str,
     needle_lower: &str,
     replacement: &str,
+    unclear: &mut bool,
 ) -> Option<String> {
     if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
         return None;
     }
     // `to_ascii_lowercase` preserves exact byte offsets for all UTF-8 codepoints.
     let hay_lower = haystack.to_ascii_lowercase();
-    let hits = token_match_offsets(&hay_lower, needle_lower);
+    let mut hits = Vec::new();
+    for (at, fit) in token_matches(&hay_lower, needle_lower) {
+        match fit {
+            Fit::Exact => hits.push(at),
+            Fit::Unclear => *unclear = true,
+            Fit::No => {}
+        }
+    }
     if hits.is_empty() {
         return None;
     }
@@ -11069,6 +11229,7 @@ fn scrub_string_in_place(
     target: &mut String,
     needles_lower: &[&str],
     hashes: &HashedSubjects,
+    unclear: &mut bool,
 ) -> bool {
     if target.is_empty() {
         return false;
@@ -11092,9 +11253,11 @@ fn scrub_string_in_place(
     }
 
     let mut changed = false;
-    for &needle in needles_lower {
+    let mut left = false;
+    let url_spellings: Vec<String> = needles_lower.iter().filter_map(|n| url_spelling(n)).collect();
+    for needle in needles_lower.iter().copied().chain(url_spellings.iter().map(String::as_str)) {
         if let Some(replaced) =
-            replace_ascii_case_insensitive(target, needle, GDPR_REDACTED_PLACEHOLDER)
+            replace_ascii_case_insensitive(target, needle, GDPR_REDACTED_PLACEHOLDER, &mut left)
         {
             *target = replaced;
             changed = true;
@@ -11102,14 +11265,15 @@ fn scrub_string_in_place(
     }
     for h in &hashes.set {
         if let Some(replaced) =
-            replace_ascii_case_insensitive(target, h, GDPR_REDACTED_PLACEHOLDER)
+            replace_ascii_case_insensitive(target, h, GDPR_REDACTED_PLACEHOLDER, &mut left)
         {
             *target = replaced;
             changed = true;
         }
     }
     // Round 3 #7: hashed subjects inside text, found without plaintext.
-    let spans = hash_token_spans(&target.to_ascii_lowercase(), hashes);
+    let (spans, left_hashed) = hash_token_spans(&target.to_ascii_lowercase(), hashes);
+    left |= left_hashed;
     if !spans.is_empty() {
         let mut out = String::with_capacity(target.len());
         let mut pos = 0usize;
@@ -11122,17 +11286,20 @@ fn scrub_string_in_place(
         *target = out;
         changed = true;
     }
-    // R3-a3-3 + Carbon-17 P1-6: ALWAYS check folded_hit on the post-inline-scrubbed `*target`
-    // (even when `changed == true`) so a string holding BOTH a plain copy AND an encoded/expanded
-    // copy (`jane@example.com` + `jane%40example.com`) never leaks the encoded copy!
+    // Also after a change: the text can hold a plain copy and an encoded one.
     {
         let lowered = target.to_ascii_lowercase();
         let needles: Vec<String> = needles_lower.iter().map(|n| n.to_string()).collect();
-        if folded_hit(target, &lowered, &needles, hashes, false) {
-            *target = GDPR_REDACTED_PLACEHOLDER.to_string();
-            changed = true;
+        match folded_fit(target, &lowered, &needles, hashes) {
+            Fit::Exact => {
+                *target = GDPR_REDACTED_PLACEHOLDER.to_string();
+                return true;
+            }
+            Fit::Unclear => left = true,
+            Fit::No => {}
         }
     }
+    *unclear |= left;
     changed
 }
 
@@ -11140,13 +11307,14 @@ fn scrub_unmapped_in_place(
     val: &mut Value,
     needles_lower: &[&str],
     hashes: &HashedSubjects,
+    unclear: &mut bool,
 ) -> bool {
     match val {
-        Value::String(s) => scrub_string_in_place(s, needles_lower, hashes),
+        Value::String(s) => scrub_string_in_place(s, needles_lower, hashes, unclear),
         Value::Array(items) => {
             let mut changed = false;
             for item in items {
-                if scrub_unmapped_in_place(item, needles_lower, hashes) {
+                if scrub_unmapped_in_place(item, needles_lower, hashes, unclear) {
                     changed = true;
                 }
             }
@@ -11155,7 +11323,7 @@ fn scrub_unmapped_in_place(
         Value::Object(map) => {
             let mut changed = false;
             for v in map.values_mut() {
-                if scrub_unmapped_in_place(v, needles_lower, hashes) {
+                if scrub_unmapped_in_place(v, needles_lower, hashes, unclear) {
                     changed = true;
                 }
             }
@@ -11164,7 +11332,7 @@ fn scrub_unmapped_in_place(
                 .keys()
                 .filter(|k| {
                     let mut probe = (*k).clone();
-                    scrub_string_in_place(&mut probe, needles_lower, hashes)
+                    scrub_string_in_place(&mut probe, needles_lower, hashes, unclear)
                 })
                 .cloned()
                 .collect();
@@ -11182,7 +11350,7 @@ fn scrub_unmapped_in_place(
         }
         Value::Number(n) => {
             let mut probe = n.to_string();
-            if scrub_string_in_place(&mut probe, needles_lower, hashes) {
+            if scrub_string_in_place(&mut probe, needles_lower, hashes, unclear) {
                 *val = Value::String(GDPR_REDACTED_PLACEHOLDER.to_string());
                 true
             } else {
@@ -11215,6 +11383,7 @@ impl GdprMemoryScrubber {
             return false;
         };
         let mut changed = false;
+        let mut unclear = false;
         for m in ms {
             for (vals, hashes) in [
                 (&m.drop_values_lower, &m.drop_hashes),
@@ -11222,8 +11391,12 @@ impl GdprMemoryScrubber {
             ] {
                 let mut needles: Vec<&str> = vals.iter().map(String::as_str).collect();
                 needles.sort_unstable_by_key(|n| std::cmp::Reverse(n.len()));
-                changed |= scrub_unmapped_in_place(v, &needles, hashes);
+                changed |= scrub_unmapped_in_place(v, &needles, hashes, &mut unclear);
             }
+        }
+        // Only a copy: the stored event has the same text and is counted by the purge.
+        if unclear {
+            tracing::debug!("GDPR: a possible match in an in-memory copy was left in place");
         }
         changed
     }
@@ -11246,6 +11419,9 @@ pub(crate) struct CompiledGdprRules {
     /// Keyed rules that could not be used because no receipt key was available (R3-a3-7). A
     /// purge with any reports an error, so the erasure is never called complete.
     pub(crate) keyed_without_key: usize,
+    /// Records and entity values left in place because a match could be someone else (NAN-6332).
+    /// A purge that looks at one twice counts it twice.
+    unclear: AtomicU64,
 }
 
 /// Rules file cache for the live flusher and WAL replay: reloads only when the file changes.
@@ -11390,7 +11566,7 @@ impl CompiledGdprRules {
                 by_tenant.entry(tenant).or_default().push(m);
             }
         }
-        Self { by_tenant, keyed_without_key }
+        Self { by_tenant, keyed_without_key, unclear: AtomicU64::new(0) }
     }
 
     #[inline]
@@ -11433,35 +11609,58 @@ impl CompiledGdprRules {
     /// of the tenant applies regardless of cutoff.
     pub(crate) fn value_matches(&self, tenant_id: &str, value: &str) -> bool {
         let key = Self::normalize_tenant_key(tenant_id);
-        self.by_tenant
+        let fits = self
+            .by_tenant
             .get(key.as_ref())
             .into_iter()
             .flatten()
-            .any(|m| {
-                TenantGdprMatcher::matches_text_value(value, &m.drop_values_lower, &m.drop_hashes)
-                    || TenantGdprMatcher::matches_text_value(
-                        value,
-                        &m.redact_values_lower,
-                        &m.redact_hashes,
-                    )
-            })
+            .map(|m| {
+                TenantGdprMatcher::text_fit(value, &m.drop_values_lower, &m.drop_hashes).max(
+                    TenantGdprMatcher::text_fit(value, &m.redact_values_lower, &m.redact_hashes),
+                )
+            });
+        self.is_exact(best_fit(fits))
     }
 
     /// True if any field of `rec` names an erased subject of `tenant_id` under either mode.
     pub(crate) fn record_matches(&self, tenant_id: &str, rec: &OcsfRecord) -> bool {
+        self.record_fit(tenant_id, rec) == Fit::Exact
+    }
+
+    /// [`Self::record_matches`], counting a record that is left because its match is unclear.
+    pub(crate) fn record_matches_counted(&self, tenant_id: &str, rec: &OcsfRecord) -> bool {
+        self.is_exact(self.record_fit(tenant_id, rec))
+    }
+
+    fn record_fit(&self, tenant_id: &str, rec: &OcsfRecord) -> Fit {
         let Some(root) = rec.payload.as_object() else {
-            return false;
+            return Fit::No;
         };
-        self.applicable(tenant_id, rec.ingest_time_ms).any(|m| {
-            root.values().any(|v| {
-                TenantGdprMatcher::matches_unmapped_value(v, &m.drop_values_lower, &m.drop_hashes)
-                    || TenantGdprMatcher::matches_unmapped_value(
-                        v,
-                        &m.redact_values_lower,
-                        &m.redact_hashes,
-                    )
+        best_fit(self.applicable(tenant_id, rec.ingest_time_ms).flat_map(|m| {
+            root.values().map(|v| {
+                TenantGdprMatcher::json_fit(v, &m.drop_values_lower, &m.drop_hashes).max(
+                    TenantGdprMatcher::json_fit(v, &m.redact_values_lower, &m.redact_hashes),
+                )
             })
-        })
+        }))
+    }
+
+    fn is_exact(&self, fit: Fit) -> bool {
+        if fit == Fit::Unclear {
+            self.unclear.fetch_add(1, Ordering::Relaxed);
+        }
+        fit == Fit::Exact
+    }
+
+    /// Take back what a first look counted, when the same rows are read again.
+    pub(crate) fn reset_unclear(&self, to: u64) {
+        self.unclear.store(to, Ordering::Relaxed);
+    }
+
+    /// Records and values counted as unclear so far. Callers take the difference around a unit
+    /// of work.
+    pub(crate) fn unclear_count(&self) -> u64 {
+        self.unclear.load(Ordering::Relaxed)
     }
 
     /// Apply active GDPR erasure rules for `tenant_id` in place, only to events ingested at or
@@ -11495,12 +11694,17 @@ impl CompiledGdprRules {
             return GdprRecordOutcome::Unchanged;
         }
         let ts = rec.ingest_time_ms;
-        if self.applicable(tenant_id, ts).any(|m| m.should_drop_record(rec)) {
+        let drop = best_fit(self.applicable(tenant_id, ts).map(|m| m.drop_fit(rec)));
+        if drop == Fit::Exact {
             return GdprRecordOutcome::Drop;
         }
         let mut changed = false;
+        let mut unclear = drop == Fit::Unclear;
         for m in self.applicable(tenant_id, ts) {
-            changed |= m.redact_record(rec);
+            changed |= m.redact_record(rec, &mut unclear);
+        }
+        if unclear {
+            self.unclear.fetch_add(1, Ordering::Relaxed);
         }
         if changed {
             GdprRecordOutcome::Redacted
@@ -11585,6 +11789,7 @@ fn purge_gdpr_erased_segments_impl(
     //     match now. The tombstone stays and the sweep drops it when it finds the file gone.
     purge_gdpr_pending_delete_files(coordinator, &compiled, &mut report);
 
+    let unclear_before_values = compiled.unclear_count();
     // 3. Prevalence snapshot on disk.
     if let Err(err) = scrub_gdpr_prevalence_snapshot(coordinator, &compiled) {
         report.errors.push(format!("scrub prevalence snapshot: {err:#}"));
@@ -11615,12 +11820,15 @@ fn purge_gdpr_erased_segments_impl(
             .push(format!("scrub behavior ledger: {err:#}"));
     }
 
+    report.values_unclear = compiled.unclear_count() - unclear_before_values;
+
     // 4. Cold tier objects.
     purge_gdpr_cold_segments(coordinator, &compiled, now_ms_val, &mut report);
 
     // 5. Verification: no WAL file may still hold the subject.
     verify_gdpr_wal_clean(coordinator.data_dir(), &compiled, &mut report);
 
+    report.log_unclear();
     Ok(report)
 }
 
@@ -11773,6 +11981,7 @@ fn purge_gdpr_hot_pass(
         let mut seg_rows_scanned: u64 = 0;
         let mut dropped: u64 = 0;
         let mut redacted: u64 = 0;
+        let unclear_before = compiled.unclear_count();
         let mut stream_out: Option<GdprStreamWriter> = None;
         let mut stream_err: Option<String> = None;
 
@@ -11893,8 +12102,10 @@ fn purge_gdpr_hot_pass(
         if dropped == 0 && redacted == 0 {
             report.segments_unchanged += 1;
             settled.insert(entry.segment_id.clone());
+            report.note_unclear(&entry.segment_id, compiled.unclear_count() - unclear_before);
             continue;
         }
+        let unclear = compiled.unclear_count() - unclear_before;
 
         let mut new_entries: Vec<ManifestSegmentEntry> = Vec::new();
         let mut new_paths: Vec<PathBuf> = Vec::new();
@@ -11949,6 +12160,7 @@ fn purge_gdpr_hot_pass(
             report.removed_segment_ids.push(entry.segment_id.clone());
             if let Some(nid) = new_seg_id {
                 settled.insert(nid.clone());
+                report.note_unclear(&nid, unclear);
                 report.segments_rewritten += 1;
                 report.rewritten_segment_ids.push(nid);
             } else {
@@ -12337,9 +12549,12 @@ fn purge_gdpr_cold_segments(
     };
     let scratch = coordinator.data_dir().join(COLD_EXPORT_TMP_DIR_NAME);
     for cref in affected {
-        if let Err(err) =
-            purge_gdpr_one_cold_segment(coordinator, compiled, store.as_ref(), &scratch, &cref, now_ms_val, report)
-        {
+        let unclear_before = compiled.unclear_count();
+        let res =
+            purge_gdpr_one_cold_segment(coordinator, compiled, store.as_ref(), &scratch, &cref, now_ms_val, report);
+        // A rewritten cold segment keeps its ID.
+        report.note_unclear(&cref.segment_id, compiled.unclear_count() - unclear_before);
+        if let Err(err) = res {
             report.errors.push(format!(
                 "erase cold segment {} ({}): {err:#}",
                 cref.segment_id, cref.object_key
@@ -12411,7 +12626,7 @@ fn purge_gdpr_one_cold_segment(
         let id = uuid::Uuid::parse_str(&row.id)
             .map(|u| *u.as_bytes())
             .map_err(|e| anyhow!("cold row id {}: {e}", row.id))?;
-        let payload: Value = serde_json::from_str(&row.ocsf_json)
+        let payload: Value = crate::storage::json_depth::from_stored_str(&row.ocsf_json)
             .map_err(|e| anyhow!("cold row {} JSON: {e}", row.id))?;
         let wire_bytes = row.ocsf_json.len();
         let tenant = row.tenant_id.clone();
@@ -13222,8 +13437,8 @@ impl Default for DiskPressureConfig {
 
 impl DiskPressureConfig {
     /// Build a [`DiskPressureConfig`] whose `max_wal_bytes` is auto-sized from `wal_dir` via
-    /// [`configured_max_wal_bytes_for_dir`] (`clamp(25% of WAL FS capacity, 2 GiB, 64 GiB)` when
-    /// `NANO_OCSF_MAX_WAL_BYTES` is unset / `"auto"`, falling back to `2 GiB`).
+    /// [`configured_max_wal_bytes_for_dir`] (`clamp(min(25% of WAL FS, available + existing WAL), 256 MiB, 64 GiB)`
+    /// when `NANO_OCSF_MAX_WAL_BYTES` is unset / `"auto"`, falling back to `2 GiB`).
     pub fn for_wal_dir(wal_dir: &Path) -> Self {
         Self {
             max_wal_bytes: configured_max_wal_bytes_for_dir(wal_dir),
@@ -13602,7 +13817,7 @@ fn configured_compaction_max_batch_rows_override() -> Option<usize> {
 
 /// Resolve uncompressed raw wire byte cap from `NANO_OCSF_COMPACTION_MAX_BATCH_RAW_BYTES`,
 /// falling back to [`COMPACTION_MAX_BATCH_WIRE_BYTES_ENV`] and then
-/// [`nano_budget::RuntimeResourceBudget::compactor_max_batch_raw_bytes`] (`clamp(ram/64, 32 MiB, 512 MiB)`).
+/// [`nano_budget::RuntimeResourceBudget::compactor_max_batch_raw_bytes`] (`32 MiB..=768 MiB`).
 pub fn configured_compaction_max_batch_wire_bytes() -> u64 {
     configured_compaction_max_batch_wire_bytes_override().unwrap_or_else(|| {
         nano_budget::RuntimeResourceBudget::detect().compactor_max_batch_raw_bytes()
@@ -13810,11 +14025,13 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
 
         // Load all nested arrays sorted by topological nesting depth (outer before inner).
         let mut array_paths: Vec<&str> = s_dir.arrays.keys().map(String::as_str).collect();
-        array_paths.sort_by_key(|k| (k.matches("[]").count(), *k));
-        let mut arrays: Vec<(&str, ArrayStructStripe)> = Vec::with_capacity(array_paths.len());
+        array_paths.sort_by_key(|k| (s_dir.arrays[*k].level_offset_chunks.len(), *k));
+        let mut arrays: Vec<(Vec<&str>, ArrayStructStripe)> = Vec::with_capacity(array_paths.len());
         for arr_path in array_paths {
             let arr = reader.read_array_struct_stripe(s_idx, arr_path)?;
-            arrays.push((arr_path, arr));
+            if let Some(parts) = crate::storage::reader::readable_array_parts(s_dir, arr_path)? {
+                arrays.push((parts, arr));
+            }
         }
 
         // Pre-split non-system payload columns for fast inner loop.
@@ -13859,7 +14076,7 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
             if let Some(mc) = json_meta_col {
                 if let Some(s) = mc.as_str(r) {
                     if !s.is_empty() {
-                        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(s) {
+                        if let Ok(Value::Object(m)) = crate::storage::json_depth::from_stored_str::<Value>(s) {
                             deep_merge_objects(&mut root_map, m);
                         }
                     }
@@ -13878,7 +14095,7 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
             if let Some(tc) = unmapped_tail_col {
                 if let Some(tail_json) = tc.as_str(r) {
                     if !tail_json.is_empty() {
-                        if let Ok(Value::Object(mut tmap)) = serde_json::from_str::<Value>(tail_json)
+                        if let Ok(Value::Object(mut tmap)) = crate::storage::json_depth::from_stored_str::<Value>(tail_json)
                         {
                             if let Some(Value::Object(spilled)) =
                                 tmap.remove(UNMAPPED_TAIL_SPILLED_ROOT_KEY)
@@ -13900,7 +14117,7 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
             }
 
             // 4. Reconstruct nested arrays in topological depth order.
-            for (arr_path, arr) in &arrays {
+            for (parts, arr) in &arrays {
                 if arr.level_offsets.is_empty() {
                     continue;
                 }
@@ -13909,11 +14126,10 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
                 if leaf_start == leaf_end {
                     continue;
                 }
-                let parts: Vec<&str> = arr_path.split("[].").collect();
                 if parts.len() == 1 {
                     insert_dotted(&mut root_map, parts[0], arr.reconstruct_row(r));
                 } else {
-                    attach_nested_array_from_stripe(&mut root_map, &parts, arr, 0, r);
+                    attach_nested_array_from_stripe(&mut root_map, parts, arr, 0, r);
                 }
             }
 
@@ -13929,6 +14145,9 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
                 .max(avg_wire_bytes)
                 .max(avg_uncompressed_col_bytes);
 
+            let mut payload = Value::Object(root_map);
+            crate::storage::json_depth::limit_json_depth(&mut payload);
+
             records.push(OcsfRecord {
                 id,
                 event_time_ms,
@@ -13937,7 +14156,7 @@ pub fn read_stripe_records(reader: &SegmentReader, s_idx: u32) -> Result<Vec<Ocs
                 ocsf_version,
                 source_type_id,
                 source_type,
-                payload: Value::Object(root_map),
+                payload,
                 wire_bytes: raw_len,
                 matched_rule_ids: Vec::new(),
             });
@@ -13987,7 +14206,7 @@ fn reconstruct_array_elements(
                 continue;
             }
             if let Some(raw_json) = m.strip_prefix("__json__") {
-                if let Ok(v) = serde_json::from_str::<Value>(raw_json) {
+                if let Ok(v) = crate::storage::json_depth::from_stored_str::<Value>(raw_json) {
                     items.push(v);
                     continue;
                 }
@@ -14004,7 +14223,7 @@ fn reconstruct_array_elements(
         let mut obj = meta_col
             .and_then(|mc| mc.as_str(elem_idx))
             .filter(|s| !s.is_empty() && *s != "__null__" && !s.starts_with("__json__"))
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|s| crate::storage::json_depth::from_stored_str::<Value>(s).ok())
             .and_then(|v| match v {
                 Value::Object(m) => Some(m),
                 _ => None,
@@ -14072,6 +14291,56 @@ fn explicit_dedup_key(rec: &OcsfRecord) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// Prefix of dedup keys that ingest derives from what a sender supplied (see
+/// `stamp_client_dedup_keys`). Every other key was minted by nano itself.
+const CLIENT_DEDUP_KEY_PREFIX: &str = "client:";
+
+/// Identity under which a record with an explicit dedup key is collapsed at compaction, `None` if
+/// it has no key.
+///
+/// A `client:` key can come out of the event itself (`idempotency_key`), so anyone who controls a
+/// log line can reuse the key of another event. The key alone must therefore never remove a stored
+/// event: the content has to match as well (f289). A sender's retry repeats the same content and
+/// still collapses.
+fn explicit_dedup_identity(rec: &OcsfRecord) -> Option<(u16, u128)> {
+    let key = explicit_dedup_key(rec)?;
+    let key_hash = xxh3_128(key.as_bytes());
+    if !key.starts_with(CLIENT_DEDUP_KEY_PREFIX) {
+        return Some((rec.source_type_id, key_hash));
+    }
+    let mut both = [0u8; 32];
+    both[..16].copy_from_slice(&key_hash.to_le_bytes());
+    both[16..].copy_from_slice(&retry_content_hash(rec).to_le_bytes());
+    Some((rec.source_type_id, xxh3_128(&both)))
+}
+
+/// Hash of the parts of an event that a retry repeats: `raw_data`, or without it the payload minus
+/// what the server fills in on every attempt (receive time, `metadata`, enrichments, `_nano_*`).
+fn retry_content_hash(rec: &OcsfRecord) -> u128 {
+    let payload = rec.payload.as_object();
+    if let Some(raw) = payload
+        .and_then(|p| p.get("raw_data"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return xxh3_128(raw.as_bytes());
+    }
+    let mut buf = Vec::with_capacity(256);
+    for (k, v) in payload.into_iter().flatten() {
+        if matches!(k.as_str(), "time" | "time_dt" | "metadata" | "enrichments") {
+            continue;
+        }
+        if let (true, Some(unmapped)) = (k == "unmapped", v.as_object()) {
+            for (uk, uv) in unmapped.iter().filter(|(uk, _)| !uk.starts_with('_')) {
+                let _ = serde_json::to_writer(&mut buf, &(k, uk, uv));
+            }
+            continue;
+        }
+        let _ = serde_json::to_writer(&mut buf, &(k, v));
+    }
+    xxh3_128(&buf)
 }
 
 /// Return `true` iff this record is explicitly marked as a retry/replay (`unmapped._nano_replay = true`,
@@ -14206,7 +14475,8 @@ fn content_dedup_key(rec: &OcsfRecord) -> (i64, u16, u128) {
 /// - **Legitimate identical same-second events** (e.g. 50 identical 1s-precision SSH brute-force
 ///   or firewall syslog lines with distinct `UUIDv8`s and NO replay/dedup marker) ALL SURVIVE!
 /// - **Exact duplicate `UUIDv8`s** (e.g. WAL crash-recovery duplicate rows) deduplicate to 1 row.
-/// - **Explicit shipper keys** (`unmapped._nano_dedup_key`) deduplicate per `(source_type_id, key)`.
+/// - **Explicit shipper keys** (`unmapped._nano_dedup_key`) deduplicate per `(source_type_id, key)`,
+///   and for sender-supplied `client:` keys only when the content matches too.
 /// - **Explicit replays** (`unmapped._nano_replay = true` / `X-Nano-Replay: true`) deduplicate by
 ///   per-batch content ordinal `(content_key, within_batch_ordinal)` so:
 ///   - `K` originals + `K` replays in a replay batch collapse cleanly to `K` rows,
@@ -14230,8 +14500,7 @@ impl CompactDedupFilter {
     }
 
     pub(crate) fn push(&mut self, rec: OcsfRecord, out: &mut Vec<OcsfRecord>) {
-        if let Some(dk) = explicit_dedup_key(&rec) {
-            let key = (rec.source_type_id, xxh3_128(dk.as_bytes()));
+        if let Some(key) = explicit_dedup_identity(&rec) {
             if self.seen_explicit_keys.insert(key) {
                 self.seen_ids.insert(rec.id);
                 *self
@@ -15024,8 +15293,7 @@ impl StreamingDedupState {
 
     /// Return `true` iff `rec` is emitted now. Explicit replays are deferred (returns `false`).
     fn admit(&mut self, input_idx: usize, ordinal: u64, rec: &OcsfRecord) -> bool {
-        if let Some(dk) = explicit_dedup_key(rec) {
-            let key = (rec.source_type_id, xxh3_128(dk.as_bytes()));
+        if let Some(key) = explicit_dedup_identity(rec) {
             if self.seen_explicit_keys.insert(key) {
                 self.seen_ids.insert(rec.id);
                 self.count_content(rec);
@@ -15142,7 +15410,7 @@ fn compact_run_streaming(
                     spec,
                     entry,
                     &seg_path,
-                    &format!("open {} segment: {err}", spec.tier_label),
+                    &format!("open {} segment: {err:#}", spec.tier_label),
                 );
                 corrupt_input = true;
             }
@@ -15350,7 +15618,7 @@ fn compact_run_streaming(
                             spec,
                             &run[i],
                             &paths[i],
-                            &format!("decode {} segment: {err}", spec.tier_label),
+                            &format!("decode {} segment: {err:#}", spec.tier_label),
                         );
                         return Ok(None);
                     }
@@ -15361,7 +15629,7 @@ fn compact_run_streaming(
                             spec,
                             &run[i],
                             &paths[i],
-                            &format!("sink rejected corrupt {} segment: {err}", spec.tier_label),
+                            &format!("sink rejected corrupt {} segment: {err:#}", spec.tier_label),
                         );
                         return Ok(None);
                     }
@@ -15378,7 +15646,7 @@ fn quarantine_compaction_input(
     spec: &StreamingMergeSpec<'_>,
     entry: &ManifestSegmentEntry,
     seg_path: &Path,
-    error: &str,
+    reason: &str,
 ) {
     let tier_label = spec.tier_label;
     tracing::error!(
@@ -15386,7 +15654,7 @@ fn quarantine_compaction_input(
         segment_id = %entry.segment_id,
         file_name = %entry.file_name,
         path = %seg_path.display(),
-        error = %error,
+        reason = %reason,
         "corrupt {tier_label} segment quarantined during compaction; skipping affected run so healthy groups continue"
     );
     coordinator.quarantine_segment(entry.segment_id.clone());
@@ -15475,7 +15743,7 @@ where
                     tracing::error!(
                         worker = worker_prefix,
                         partitions_failed = combined.partitions_failed,
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "compaction partition failed; isolating failure and continuing remaining partitions"
                     );
                 }
@@ -15510,7 +15778,7 @@ where
                                     worker = %prefix,
                                     worker_idx = idx,
                                     partitions_failed = local.partitions_failed,
-                                    error = %err,
+                                    error = %format!("{err:#}"),
                                     "compaction partition failed; isolating failure and continuing remaining partitions"
                                 );
                             }
@@ -15523,7 +15791,7 @@ where
                 Err(err) => {
                     tracing::warn!(
                         worker = idx,
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "failed to spawn compaction worker thread; draining remaining partitions inline"
                     );
                     break;
@@ -15548,7 +15816,7 @@ where
                         tracing::error!(
                             worker = worker_prefix,
                             partitions_failed = local.partitions_failed,
-                            error = %err,
+                            error = %format!("{err:#}"),
                             "compaction partition failed inline; isolating failure and continuing remaining partitions"
                         );
                     }
@@ -15852,7 +16120,7 @@ pub fn compact_l0_segments_with_options(
                             }
                             Err(err) => {
                                 tracing::warn!(
-                                    "failed to remove compacted L0 segment {}: {err}",
+                                    "failed to remove compacted L0 segment {}: {err:#}",
                                     old_path.display()
                                 );
                             }
@@ -16268,7 +16536,7 @@ pub fn compact_l1_segments_with_options(
                             }
                             Err(err) => {
                                 tracing::warn!(
-                                    "failed to remove compacted L1 segment {}: {err}",
+                                    "failed to remove compacted L1 segment {}: {err:#}",
                                     old_path.display()
                                 );
                             }
@@ -16588,7 +16856,7 @@ pub fn compact_l1_segments_with_options(
                                 }
                                 Err(err) => {
                                     tracing::warn!(
-                                        "failed to remove compacted small L2 segment {}: {err}",
+                                        "failed to remove compacted small L2 segment {}: {err:#}",
                                         old_path.display()
                                     );
                                 }
@@ -16787,7 +17055,7 @@ pub fn sweep_pending_deletes_coordinated(
             }
             Err(err) => {
                 tracing::warn!(
-                    "sweep_pending_deletes failed to unlink {}: {err} (will retry)",
+                    "sweep_pending_deletes failed to unlink {}: {err:#} (will retry)",
                     path.display()
                 );
             }
@@ -17597,6 +17865,20 @@ pub fn run_cold_tier_cycle_coordinated(
     opts: &ColdTierOptions,
     now_ms_val: i64,
 ) -> Result<ColdTierReport> {
+    let fixed = || opts.retention_days;
+    run_cold_tier_cycle_with_live_retention(coordinator, cold_cfg, store, opts, &fixed, now_ms_val)
+}
+
+/// [`run_cold_tier_cycle_coordinated`] for a running server: the uploads can take hours, so
+/// expired objects are found with `live_retention_days` and not with `opts` (NAN-6368).
+fn run_cold_tier_cycle_with_live_retention(
+    coordinator: &ManifestCoordinator,
+    cold_cfg: &ColdTierConfig,
+    store: &dyn ObjectStore,
+    opts: &ColdTierOptions,
+    live_retention_days: &dyn Fn() -> u32,
+    now_ms_val: i64,
+) -> Result<ColdTierReport> {
     if !cold_cfg.is_enabled() {
         return Ok(ColdTierReport::default());
     }
@@ -17868,43 +18150,12 @@ pub fn run_cold_tier_cycle_coordinated(
     }
 
     // 5. Cold Retention TTL Enforcement: delete expired cold objects on cold store, THEN remove from manifest.
-    if opts.retention_days > 0 {
-        let cold_cutoff_ms =
-            now_ms_val.saturating_sub((opts.retention_days as i64).saturating_mul(MS_PER_DAY));
-        let cur_snap = coordinator.snapshot();
-        let expired: Vec<ColdSegmentRef> = cur_snap
-            .cold_segments
-            .iter()
-            .filter(|c| c.max_event_time_ms < cold_cutoff_ms)
-            .cloned()
-            .collect();
-
-        let mut deleted_ids: HashSet<String> = HashSet::new();
-        for cref in expired {
-            match store.delete(&cref.object_key) {
-                Ok(()) => {
-                    deleted_ids.insert(cref.segment_id.clone());
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        segment_id = %cref.segment_id,
-                        object_key = %cref.object_key,
-                        error = %err,
-                        "failed deleting expired cold Parquet object; retaining ref for retry"
-                    );
-                }
-            }
-        }
-        if !deleted_ids.is_empty() {
-            let removed = coordinator.remove_cold_segments(&deleted_ids, now_ms_val)?;
-            for c in removed {
-                report.cold_segments_expired += 1;
-                report.cold_rows_expired = report.cold_rows_expired.saturating_add(c.row_count);
-                report.cold_bytes_expired = report.cold_bytes_expired.saturating_add(c.bytes);
-                report.expired_segment_ids.push(c.segment_id);
-            }
-        }
-    }
+    let expired =
+        evict_expired_cold_segments_live(coordinator, store, live_retention_days, now_ms_val)?;
+    report.cold_segments_expired = expired.cold_segments_expired;
+    report.cold_rows_expired = expired.cold_rows_expired;
+    report.cold_bytes_expired = expired.cold_bytes_expired;
+    report.expired_segment_ids = expired.expired_segment_ids;
 
     if report.segments_tiered == 0 {
         let _ = coordinator.record_cold_tier_run(cold_cfg, now_ms_val);
@@ -17944,16 +18195,30 @@ pub fn evict_expired_cold_segments_with_store(
     retention_days: u32,
     now_ms_val: i64,
 ) -> Result<ColdTierReport> {
-    if retention_days == 0 {
-        return Ok(ColdTierReport::default());
-    }
-    let cold_cutoff_ms =
-        now_ms_val.saturating_sub((retention_days as i64).saturating_mul(MS_PER_DAY));
+    evict_expired_cold_segments_live(coordinator, store, &|| retention_days, now_ms_val)
+}
+
+/// Like [`evict_expired_cold_segments_with_store`], but asks for the retention again before every
+/// delete, because deletes cannot be undone and an admin may raise it meanwhile (NAN-6368).
+/// `0` keeps everything.
+fn evict_expired_cold_segments_live(
+    coordinator: &ManifestCoordinator,
+    store: &dyn ObjectStore,
+    live_retention_days: &dyn Fn() -> u32,
+    now_ms_val: i64,
+) -> Result<ColdTierReport> {
+    let is_expired = |c: &ColdSegmentRef| match live_retention_days() {
+        0 => false,
+        days => {
+            c.max_event_time_ms
+                < now_ms_val.saturating_sub(i64::from(days).saturating_mul(MS_PER_DAY))
+        }
+    };
     let cur_snap = coordinator.snapshot();
     let expired: Vec<ColdSegmentRef> = cur_snap
         .cold_segments
         .iter()
-        .filter(|c| c.max_event_time_ms < cold_cutoff_ms)
+        .filter(|c| is_expired(c))
         .cloned()
         .collect();
     if expired.is_empty() {
@@ -17961,6 +18226,9 @@ pub fn evict_expired_cold_segments_with_store(
     }
     let mut deleted_ids: HashSet<String> = HashSet::new();
     for cref in expired {
+        if !is_expired(&cref) {
+            continue;
+        }
         match store.delete(&cref.object_key) {
             Ok(()) => {
                 deleted_ids.insert(cref.segment_id.clone());
@@ -17970,7 +18238,7 @@ pub fn evict_expired_cold_segments_with_store(
                     segment_id = %cref.segment_id,
                     object_key = %cref.object_key,
                     error = %err,
-                    "failed deleting expired cold Parquet object during manual retention run"
+                    "failed deleting expired cold Parquet object; retaining ref for retry"
                 );
             }
         }
@@ -18484,7 +18752,7 @@ pub fn reparse_segments_coordinated(
                     {
                         orig_shredded_unmapped.clone()
                     } else {
-                        crate::storage::dremel::compute_shredded_unmapped_paths(&batch)
+                        crate::storage::dremel::compute_shredded_unmapped_paths(&batch.iter().collect::<Vec<_>>())
                     };
                     let cfg = WriterConfig {
                         segment_id: seg_id.clone(),
@@ -18669,20 +18937,7 @@ pub fn reparse_segments_coordinated(
                 }
                 seg_dry_matching += 1;
 
-                let raw_text = orig
-                    .payload
-                    .get("raw_data")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        orig.payload
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| serde_json::to_string(&orig.payload).unwrap_or_default());
+                let raw_text = crate::types::reparse_raw_text(&orig).unwrap_or_default();
 
                 if raw_text.is_empty() {
                     seg_rows_unchanged += 1;
@@ -19239,6 +19494,21 @@ pub struct LiveIngestConfig {
     pub tenant_id: String,
     pub flush_rows: usize,
     pub flush_secs: u64,
+    /// When `true`, `flush_secs` is operator-pinned and the live EWMA adaptive tuner leaves
+    /// time-based flush cadence fixed. Defaults to `true` in [`Self::new`] for deterministic
+    /// backward compatibility; call [`Self::with_adaptive_flush`] to opt into adaptive tuning.
+    pub flush_secs_pinned: bool,
+    /// When `true`, `flush_rows` is operator-pinned and the live EWMA adaptive tuner leaves
+    /// row-based flush sizing fixed. Defaults to `true` in [`Self::new`] for deterministic
+    /// backward compatibility; call [`Self::with_adaptive_flush`] to opt into adaptive tuning.
+    pub flush_rows_pinned: bool,
+    /// Upper per-bucket row ceiling for the live EWMA adaptive flusher (defaults to
+    /// [`nano_budget::RuntimeResourceBudget::ingest_max_adaptive_flush_rows`]).
+    pub max_adaptive_flush_rows: usize,
+    /// Upper periodic flush interval ceiling (seconds) when Mirrored In-Memory Hot Tail is active
+    /// and `flush_secs_pinned == false` (`NAN-6247`; defaults to
+    /// [`nano_budget::RuntimeResourceBudget::ingest_hot_tail_max_adaptive_flush_secs`]).
+    pub hot_tail_max_adaptive_flush_secs: u64,
     pub wal_enabled: bool,
     pub compact_threshold: usize,
     /// Number of L1 segments per `(tenant_id, class_uid, ocsf_version, utc_day)` group before
@@ -19273,6 +19543,8 @@ pub struct LiveIngestConfig {
     /// in fast tests), and values above `3600` are clamped to `3600`.
     pub prevalence_publish_secs: Option<u64>,
     pub writer_threads: usize,
+    /// Mirrored in-memory hot-tail configuration (`NAN-6224`; disabled by default).
+    pub hot_tail: HotTailConfig,
 }
 
 impl LiveIngestConfig {
@@ -19282,8 +19554,14 @@ impl LiveIngestConfig {
         Self {
             data_dir: data_dir_buf,
             tenant_id: DEFAULT_TENANT_ID.to_string(),
-            flush_rows: 65_536,
+            flush_rows: crate::storage::adaptive_flush::DEFAULT_FLUSH_ROWS,
             flush_secs: DEFAULT_FLUSH_SECS,
+            flush_secs_pinned: true,
+            flush_rows_pinned: true,
+            max_adaptive_flush_rows: nano_budget::RuntimeResourceBudget::detect()
+                .ingest_max_adaptive_flush_rows(),
+            hot_tail_max_adaptive_flush_secs: nano_budget::RuntimeResourceBudget::detect()
+                .ingest_hot_tail_max_adaptive_flush_secs(),
             wal_enabled: true,
             compact_threshold: DEFAULT_COMPACT_THRESHOLD,
             l2_compact_threshold: DEFAULT_L2_COMPACT_THRESHOLD,
@@ -19298,7 +19576,35 @@ impl LiveIngestConfig {
             prevalence_window_days: 30,
             prevalence_publish_secs: None,
             writer_threads: 4,
+            hot_tail: HotTailConfig::from_env(),
         }
+    }
+
+    /// Override mirrored in-memory hot-tail settings (`NAN-6224`).
+    pub fn with_hot_tail(mut self, hot_tail: HotTailConfig) -> Self {
+        self.hot_tail = hot_tail;
+        self
+    }
+
+    /// Override the Hot-Tail-aware adaptive flush ceiling in seconds (`NAN-6247`, useful for
+    /// deterministic tests across synthetic RAM tiers).
+    pub fn with_hot_tail_max_adaptive_flush_secs(mut self, secs: u64) -> Self {
+        self.hot_tail_max_adaptive_flush_secs = secs.max(1);
+        self
+    }
+
+    /// Opt into live EWMA adaptive flush tuning per axis while bounding adaptive row targets to
+    /// `max_adaptive_flush_rows`.
+    pub fn with_adaptive_flush(
+        mut self,
+        adapt_secs: bool,
+        adapt_rows: bool,
+        max_adaptive_flush_rows: usize,
+    ) -> Self {
+        self.flush_secs_pinned = !adapt_secs;
+        self.flush_rows_pinned = !adapt_rows;
+        self.max_adaptive_flush_rows = max_adaptive_flush_rows.max(1);
+        self
     }
 }
 
@@ -19604,13 +19910,12 @@ impl LiveRetentionHandle {
             Some(d) => validate_retention_days(d)?,
             None => self.retention_days.load(Ordering::Acquire),
         };
-        let cold_policy = self.current_cold_tier_retention_days();
-        let effective_cold_days: Option<u32> = match cold_policy {
-            Some(0) => None,
-            Some(c) => Some(c),
-            None => (effective_days > 0).then_some(effective_days),
-        };
-        if effective_days == 0 && effective_cold_days.is_none() {
+        // Without an override, both tiers follow the live setting while this runs (NAN-6368).
+        let live_hot_days =
+            || override_days.unwrap_or_else(|| self.retention_days.load(Ordering::Acquire));
+        let live_cold_days =
+            || self.current_cold_tier_retention_days().unwrap_or_else(live_hot_days);
+        if effective_days == 0 && live_cold_days() == 0 {
             return Ok(LiveRetentionRunReport::default());
         }
         let ts = now_ms();
@@ -19622,6 +19927,7 @@ impl LiveRetentionHandle {
                 .pending_deletes_swept
                 .fetch_add(swept.files_deleted, Ordering::Relaxed);
         }
+        let effective_days = live_hot_days();
         let hot = if effective_days > 0 {
             let h = evict_expired_segments_with_grace(
                 &self.manifest,
@@ -19643,11 +19949,11 @@ impl LiveRetentionHandle {
         };
         let mut cold_segments_evicted = 0usize;
         let mut cold_rows_deleted = 0u64;
-        if let (Some(ref store), Some(cold_days)) = (&self.cold_store, effective_cold_days) {
-            let cold = evict_expired_cold_segments_with_store(
+        if let Some(ref store) = self.cold_store {
+            let cold = evict_expired_cold_segments_live(
                 &self.manifest,
                 store.as_ref(),
-                cold_days,
+                &live_cold_days,
                 ts,
             )?;
             cold_segments_evicted = cold.cold_segments_expired;
@@ -19690,6 +19996,7 @@ pub struct LiveIngestHandle {
     manifest: Arc<ManifestCoordinator>,
     wal: Option<Arc<WalWriter>>,
     disk_pressure_status: Arc<DiskPressureStatus>,
+    adaptive_flush: Arc<crate::storage::adaptive_flush::AdaptiveFlushTuner>,
     otel_store: Arc<Mutex<Option<Arc<OtelStore>>>>,
     parser_registry: Arc<Mutex<Option<Arc<ParserRegistry>>>>,
     flush_tx: Arc<Mutex<mpsc::SyncSender<mpsc::SyncSender<()>>>>,
@@ -19715,10 +20022,219 @@ pub struct LiveIngestHandle {
     entity_dir_publish_state: Arc<Mutex<EntityDirPublishState>>,
     entity_dir_rev_seq: Arc<AtomicU64>,
     entity_dir_erasure_gen: Arc<AtomicU64>,
+    prev_builder: Arc<Mutex<PrevalenceBuilder>>,
+    prev_sources: Arc<Mutex<HashMap<(String, PrevalenceEntityKind, String), Vec<u32>>>>,
+    prev_folded_gen: Arc<AtomicU64>,
+    prev_publish_io_lock: Arc<Mutex<()>>,
+    prev_rev_seq: Arc<AtomicU64>,
     behavior_ledger: Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>,
     enricher: Option<Arc<IngestEnricher>>,
+    /// Bounded in-memory hot-tail `.seg` chunk ring when `NANO_HOT_TAIL_ENABLED=true` (`NAN-6224`).
+    hot_tail_ring: Option<Arc<HotTailRing>>,
     recovery: WalRecoveryReport,
     _manifest_lock: ManifestExclusiveLock,
+}
+
+/// Result of reloading persisted `<data_dir>/prevalence.snap` (+ lossless `.state` / `.prev`)
+/// into a running Single-VM [`LiveIngestPipeline`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePrevalenceReloadReport {
+    pub reloaded: bool,
+    pub seed_source: String,
+    pub seeded_entities: usize,
+    pub total_entities: usize,
+    pub has_disk_index: bool,
+    pub revision: Option<String>,
+}
+
+/// Lightweight cloneable handle enabling authenticated live reload of `<data_dir>/prevalence.snap`
+/// (e.g. after running `nano-spool backfill-prevalence` against a live node) without holding any
+/// mutex on [`LiveIngestHandle`].
+#[derive(Clone)]
+pub struct LivePrevalenceReloadHandle {
+    data_dir: PathBuf,
+    manifest: Arc<ManifestCoordinator>,
+    builder: Arc<Mutex<PrevalenceBuilder>>,
+    sources: Arc<Mutex<HashMap<(String, PrevalenceEntityKind, String), Vec<u32>>>>,
+    folded_gen: Arc<AtomicU64>,
+    publish_io_lock: Arc<Mutex<()>>,
+    rev_seq: Arc<AtomicU64>,
+    enricher: Option<Arc<IngestEnricher>>,
+}
+
+impl LivePrevalenceReloadHandle {
+    /// Merge persisted `<data_dir>/prevalence.snap.state` and `<data_dir>/prevalence.snap`
+    /// (+ optional `prevalence.prev` disk index and RBAC `source_type_ids` attributions) losslessly
+    /// into the running [`PrevalenceBuilder`], hot-swap [`IngestEnricher`], and register
+    /// `prevalence.snap` in `manifest.json`.
+    ///
+    /// Follows the strict lock order `publish_io_lock -> builder -> sources`.
+    pub fn reload_from_disk(&self) -> Result<LivePrevalenceReloadReport> {
+        let _io_guard = self
+            .publish_io_lock
+            .lock()
+            .map_err(|_| anyhow!("prevalence publish IO mutex poisoned"))?;
+
+        let state_bytes = read_prevalence_builder_state(&self.data_dir);
+        let mut loaded_snap: Option<PrevalenceSnapshot> = None;
+        let mut loaded_sources: HashMap<(String, PrevalenceEntityKind, String), Vec<u32>> =
+            HashMap::new();
+        let detected_file = detect_prevalence_file(&self.data_dir);
+        if let Some(ref pf) = detected_file {
+            let pf_path = self.data_dir.join(pf);
+            match load_prevalence_snapshot_with_index(&pf_path) {
+                Ok((snap, idx)) => {
+                    for entry in idx.entries {
+                        if !entry.source_type_ids.is_empty() {
+                            let tenant = if entry.tenant_id.trim().is_empty() {
+                                DEFAULT_TENANT_ID.to_string()
+                            } else {
+                                entry.tenant_id.trim().to_ascii_lowercase()
+                            };
+                            let val = entry.value.trim().to_ascii_lowercase();
+                            if val.is_empty() {
+                                continue;
+                            }
+                            let slot = loaded_sources
+                                .entry((tenant, entry.kind, val))
+                                .or_default();
+                            for sid in entry.source_type_ids {
+                                if !slot.contains(&sid) {
+                                    slot.push(sid);
+                                }
+                            }
+                            slot.sort_unstable();
+                        }
+                    }
+                    loaded_snap = Some(snap);
+                }
+                Err(err) => {
+                    if state_bytes.is_none() {
+                        return Err(err).with_context(|| {
+                            format!("load prevalence snapshot {}", pf_path.display())
+                        });
+                    }
+                    tracing::warn!(
+                        path = %pf_path.display(),
+                        error = %format!("{err:#}"),
+                        "failed to load prevalence snapshot during live reload; falling back to lossless state"
+                    );
+                }
+            }
+        }
+
+        if state_bytes.is_none() && loaded_snap.is_none() {
+            let total_entities = self
+                .builder
+                .lock()
+                .map(|pb| pb.len())
+                .unwrap_or(0);
+            return Ok(LivePrevalenceReloadReport {
+                reloaded: false,
+                seed_source: "empty".to_string(),
+                seeded_entities: 0,
+                total_entities,
+                has_disk_index: false,
+                revision: None,
+            });
+        }
+
+        let loaded_disk_index = loaded_snap
+            .as_ref()
+            .and_then(|s| s.active_disk_index())
+            .or_else(|| {
+                self.enricher
+                    .as_ref()
+                    .and_then(|e| e.prevalence_snapshot())
+                    .and_then(|s| s.active_disk_index())
+            });
+
+        let ts = now_ms();
+        let (seed_outcome, total_entities, snap) = {
+            let mut pb = self
+                .builder
+                .lock()
+                .map_err(|_| anyhow!("PrevalenceBuilder mutex poisoned"))?;
+            let outcome = pb.seed_from_persisted(state_bytes.as_deref(), loaded_snap.as_ref());
+            let _ = pb.evict_expired_watermark();
+            let rev = self.rev_seq.fetch_add(1, Ordering::Relaxed);
+            let snap = pb.build_snapshot(format!("reload-r{rev}"), ts);
+            let total = pb.len();
+
+            let mut src_map = self.sources.lock().map_err(|_| {
+                anyhow!("prevalence source attribution mutex poisoned; aborting live reload to preserve RBAC attribution")
+            })?;
+            for (k, ids) in loaded_sources {
+                let entry = src_map.entry(k).or_default();
+                for id in ids {
+                    if !entry.contains(&id) {
+                        entry.push(id);
+                    }
+                }
+                entry.sort_unstable();
+            }
+            src_map.retain(|k, _| {
+                if !snap.tenant_entries.is_empty() {
+                    snap.tenant_entries.contains_key(k)
+                } else {
+                    snap.entries.contains_key(&(k.1, k.2.clone()))
+                }
+            });
+            drop(src_map);
+            (outcome, total, snap)
+        };
+
+        let has_disk_index = loaded_disk_index.is_some();
+        let effective_snap = if let Some(disk_idx) = loaded_disk_index {
+            let owned = Arc::try_unwrap(snap).unwrap_or_else(|a| (*a).clone());
+            Arc::new(owned.with_disk_index(Some(disk_idx)))
+        } else {
+            snap
+        };
+        let revision = effective_snap.revision.clone();
+
+        if let Some(ref enr) = self.enricher {
+            enr.hot_swap_prevalence(Arc::clone(&effective_snap));
+        }
+        self.folded_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(pf) = detected_file {
+            if let Err(err) = self.manifest.commit_prevalence_file(pf.clone()) {
+                tracing::warn!(
+                    prevalence_file = %pf,
+                    error = %format!("{err:#}"),
+                    "failed committing reloaded prevalence file to manifest.json"
+                );
+            }
+        }
+
+        let (seed_source, seeded_entities) = match seed_outcome {
+            crate::ingest::enrich::PrevalenceSeedOutcome::Lossless { entities } => {
+                ("lossless_state".to_string(), entities)
+            }
+            crate::ingest::enrich::PrevalenceSeedOutcome::LegacySnapshot { entities } => {
+                ("snapshot".to_string(), entities)
+            }
+            crate::ingest::enrich::PrevalenceSeedOutcome::Empty => ("empty".to_string(), 0),
+        };
+
+        tracing::info!(
+            seed_source = %seed_source,
+            seeded_entities,
+            total_entities,
+            has_disk_index,
+            revision = %revision,
+            "reloaded prevalence state from disk into live Single-VM pipeline"
+        );
+
+        Ok(LivePrevalenceReloadReport {
+            reloaded: true,
+            seed_source,
+            seeded_entities,
+            total_entities,
+            has_disk_index,
+            revision: Some(revision),
+        })
+    }
 }
 
 /// Lightweight cloneable handle enabling background Single-VM Postgres `user_registry` /
@@ -19891,7 +20407,7 @@ fn remove_entity_dir_fdr_journal(data_dir: &Path) {
         Err(err) => {
             tracing::warn!(
                 path = %path.display(),
-                error = %err,
+                error = %format!("{err:#}"),
                 "failed to remove compacted entity_dir_fdr.journal"
             );
         }
@@ -20119,6 +20635,50 @@ impl LiveIngestHandle {
     #[inline]
     pub fn l2_compact_threshold(&self) -> usize {
         self.l2_compact_threshold
+    }
+
+    /// Current effective periodic flush interval in seconds (adaptive or pinned).
+    #[inline]
+    pub fn effective_flush_secs(&self) -> u64 {
+        self.adaptive_flush.effective_flush_secs()
+    }
+
+    /// Current effective per-bucket row flush threshold (adaptive or pinned).
+    #[inline]
+    pub fn effective_flush_rows(&self) -> usize {
+        self.adaptive_flush.effective_flush_rows()
+    }
+
+    /// Current live EWMA ingest throughput in events per second.
+    #[inline]
+    pub fn ewma_eps(&self) -> f64 {
+        self.adaptive_flush.ewma_eps()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adaptive_flush_tuner(&self) -> &crate::storage::adaptive_flush::AdaptiveFlushTuner {
+        &self.adaptive_flush
+    }
+
+    /// Clone a lightweight [`LivePrevalenceReloadHandle`] for merging updated on-disk
+    /// `prevalence.snap` (+ `.state` / `.prev`) into the live Single-VM pipeline without restarting.
+    pub fn prevalence_reload_handle(&self) -> LivePrevalenceReloadHandle {
+        LivePrevalenceReloadHandle {
+            data_dir: self.data_dir.clone(),
+            manifest: Arc::clone(&self.manifest),
+            builder: Arc::clone(&self.prev_builder),
+            sources: Arc::clone(&self.prev_sources),
+            folded_gen: Arc::clone(&self.prev_folded_gen),
+            publish_io_lock: Arc::clone(&self.prev_publish_io_lock),
+            rev_seq: Arc::clone(&self.prev_rev_seq),
+            enricher: self.enricher.clone(),
+        }
+    }
+
+    /// Merge persisted `<data_dir>/prevalence.snap` (+ `.state` / `.prev`) directly into this
+    /// running Single-VM pipeline and hot-swap [`IngestEnricher`].
+    pub fn reload_prevalence_from_disk(&self) -> Result<LivePrevalenceReloadReport> {
+        self.prevalence_reload_handle().reload_from_disk()
     }
 
     /// Clone a lightweight [`LiveEntityDirectorySyncHandle`] for applying optional Postgres
@@ -20382,6 +20942,8 @@ impl LiveIngestHandle {
         let _ = writeln!(out, "# TYPE nanostore_ingest_backpressured gauge");
         let _ = writeln!(out, "nanostore_ingest_backpressured {backpressured}");
 
+        self.adaptive_flush.write_prometheus_metrics(&mut out);
+
         let _ = writeln!(
             out,
             "# HELP nanostore_cold_segments_tiered_total Total hot segments offloaded to cold Parquet storage."
@@ -20449,7 +21011,17 @@ impl LiveIngestHandle {
             "nanostore_otel_records_total{{signal=\"metrics\"}} {otel_total_metrics}"
         );
 
+        if let Some(ref ring) = self.hot_tail_ring {
+            out.push_str(&ring.render_prometheus_metrics());
+        }
+
         out
+    }
+
+    /// Returns the bounded in-memory [`HotTailRing`] when `NANO_HOT_TAIL_ENABLED=true`, or `None`
+    /// when disabled (zero overhead).
+    pub fn hot_tail_ring(&self) -> Option<Arc<HotTailRing>> {
+        self.hot_tail_ring.clone()
     }
 
     /// Wait for the rolling flusher, background compactor, and decoupled cold-tier worker to drain
@@ -20812,7 +21384,7 @@ fn try_publish_prevalence_snapshot(
                     if quarantined > 0 {
                         tracing::warn!(
                             quarantined_runs = quarantined,
-                            error = %first_err,
+                            error = %format!("{first_err:#}"),
                             "Single-VM quarantined corrupt spill run(s); retrying prevalence.prev compaction"
                         );
                         crate::storage::prevalence_disk::PrevalenceDiskCompactor::compact_to_disk_index_with_max_bytes(
@@ -20850,7 +21422,7 @@ fn try_publish_prevalence_snapshot(
                         }
                         Err(err) => {
                             tracing::warn!(
-                                error = %err,
+                                error = %format!("{err:#}"),
                                 "Single-VM failed opening newly compacted prevalence.prev; preserving previous disk index"
                             );
                         }
@@ -20858,7 +21430,7 @@ fn try_publish_prevalence_snapshot(
                 }
                 Err(err) => {
                     tracing::warn!(
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "Single-VM prevalence.prev disk compaction failed; preserving previous disk index alongside hot RAM snapshot"
                     );
                 }
@@ -21062,14 +21634,15 @@ fn configured_flusher_max_buffered_bytes() -> usize {
     nano_budget::RuntimeResourceBudget::detect().ingest_flusher_buffer_bytes()
 }
 
-/// Materialize single-VM behavioral deviations (`class_uid = 2099`) into atomic `.seg` files and
-/// commit them into `manifest`.
+/// Materialize single-VM behavioral deviations (`class_uid = 2099`) into coalesced atomic L0
+/// `.seg` files grouped by `(tenant, utc_day)` (chunked at 65,536 rows/segment) and commit them
+/// into `manifest`.
 ///
-/// When `source_segment_id` is non-empty, each `(tenant, utc_day, source_segment_id)` bucket uses a
-/// deterministic `dev_<short_src>_<xxh3>` segment ID and skips segments already committed in
-/// `manifest` so crash-recovery `.bhd` replay never duplicates detections across restarts.
-/// Returns `Ok(persisted_count)` iff every bucket was persisted and committed cleanly, or `Err`
-/// summarizing any failed buckets (so callers MUST handle errors and NEVER silently delete folded
+/// When every deviation in a coalesced chunk carries a non-empty `source_segment_id`, each chunk
+/// uses a deterministic `dev_b_<utc_day>_<xxh3>` segment ID and skips segments already committed
+/// in `manifest` so crash-recovery `.bhd` replay never duplicates detections across restarts.
+/// Returns `Ok(persisted_count)` iff every chunk was persisted and committed cleanly, or `Err`
+/// summarizing any failed chunks (so callers MUST handle errors and NEVER silently delete folded
 /// `.bhd` deltas before deviations are durably committed!).
 fn persist_single_vm_deviations(
     dir: &Path,
@@ -21079,26 +21652,28 @@ fn persist_single_vm_deviations(
     if devs.is_empty() {
         return Ok(0);
     }
+    const MAX_SINGLE_VM_DEV_CHUNK_ROWS: usize = 65_536;
     let publish_ms = now_ms();
-    let mut dev_buckets: BTreeMap<(String, i64, Option<String>), Vec<OcsfRecord>> =
+    let published = crate::storage::behavior_ledger::publish_deviations_deterministic(
+        devs,
+        publish_ms,
+    );
+    // P2-1: Partition `source_segment_id.is_some()` separately from ad-hoc `None` deviations so a
+    // `None`-source item can NEVER poison a deterministic coalesced chunk's `dev_b_*` ID!
+    let mut dev_buckets: BTreeMap<(String, i64, bool), Vec<(Option<String>, OcsfRecord)>> =
         BTreeMap::new();
-    for dev in devs {
-        let tenant = if dev.tenant_id.trim().is_empty() {
+    for (tenant, dev_day, src_seg, mut ocsf_rec) in published {
+        let tenant = if tenant == "default" {
             DEFAULT_TENANT_ID.to_string()
         } else {
-            dev.tenant_id.trim().to_string()
+            tenant
         };
-        let dev_day = dev.event_time_ms.div_euclid(MS_PER_DAY);
-        let src_seg = dev
-            .source_segment_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let bucket = dev_buckets.entry((tenant, dev_day, src_seg)).or_default();
-        let mut ocsf_rec = dev.to_published_ocsf_record(publish_ms);
+        let has_src = src_seg.is_some();
         ocsf_rec.strip_internal_tenant_id();
-        bucket.push(ocsf_rec);
+        dev_buckets
+            .entry((tenant, dev_day, has_src))
+            .or_default()
+            .push((src_seg, ocsf_rec));
     }
     let existing_ids: HashSet<String> = manifest
         .snapshot()
@@ -21108,76 +21683,135 @@ fn persist_single_vm_deviations(
         .collect();
     let mut persisted_rows = 0usize;
     let mut errors: Vec<String> = Vec::new();
-    for ((dev_tenant, dev_day, src_seg), dev_recs) in dev_buckets {
-        if dev_recs.is_empty() {
+    for ((dev_tenant, dev_day, has_src), mut items) in dev_buckets {
+        if items.is_empty() {
             continue;
         }
-        let bucket_rows = dev_recs.len();
-        let dev_seg_id = if let Some(ref src) = src_seg {
-            let mut short_src: String = src
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .take(24)
-                .collect();
-            if short_src.is_empty() {
-                short_src.push_str("src");
-            }
-            let det_hash = xxh3_64_with_seed(
-                format!("{dev_tenant}\0{dev_day}\0{src}").as_bytes(),
-                0x4445_5653_4547_3230,
-            );
-            let id = format!("dev_{short_src}_{det_hash:016x}");
-            if existing_ids.contains(&id) {
-                continue;
-            }
-            id
-        } else {
-            let dev_seq = SEG_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-            format!(
-                "live_c{}_d{dev_day}_{}_{dev_seq:04}",
-                crate::storage::behavior_ledger::DEVIATION_CLASS_UID,
-                now_ms()
-            )
-        };
-        let dev_file_name = format!("{dev_seg_id}.seg");
-        let dev_path = dir.join(&dev_file_name);
-        let dev_wcfg = WriterConfig {
-            segment_id: dev_seg_id.clone(),
-            tenant_id: dev_tenant,
-            logical_path: Some(dev_path.to_string_lossy().into_owned()),
-            ..WriterConfig::default()
-        };
-        match SegmentWriter::write_to_vec(dev_recs, dev_wcfg) {
-            Ok((dev_bytes, dev_meta)) => {
-                if let Err(err) = atomic_write_bytes(&dev_path, &dev_bytes) {
-                    tracing::error!(
-                        segment_id = %dev_seg_id,
-                        error = %err,
-                        "failed writing single-VM deviation .seg"
-                    );
-                    errors.push(format!("write {dev_seg_id}: {err}"));
-                } else if let Err(err) = manifest.commit_segment(
-                    ManifestSegmentEntry::from_meta(&dev_meta, dev_file_name, TIER_L0),
-                    None,
-                ) {
-                    let _ = fs::remove_file(&dev_path);
-                    tracing::error!(
-                        segment_id = %dev_seg_id,
-                        error = %err,
-                        "failed committing single-VM deviation .seg"
-                    );
-                    errors.push(format!("commit {dev_seg_id}: {err}"));
-                } else {
-                    persisted_rows = persisted_rows.saturating_add(bucket_rows);
+        // P2-3: Before coalescing a multi-source recovery batch (`[A, B]` or `[A, B, C]`), filter
+        // out any source segment whose single-source deterministic `dev_b_*` segment ID was ALREADY
+        // committed during live single-flush ingest before crash!
+        if has_src && !existing_ids.is_empty() {
+            let mut by_src: BTreeMap<String, Vec<OcsfRecord>> = BTreeMap::new();
+            for (src_opt, rec) in items {
+                if let Some(src) = src_opt {
+                    by_src.entry(src).or_default().push(rec);
                 }
             }
-            Err(err) => {
-                tracing::error!(
-                    segment_id = %dev_seg_id,
-                    error = %err,
-                    "failed encoding single-VM deviation .seg"
+            let mut surviving: Vec<(Option<String>, OcsfRecord)> = Vec::new();
+            for (src, mut src_recs) in by_src {
+                src_recs.sort_by(|a, b| {
+                    a.event_time_ms
+                        .cmp(&b.event_time_ms)
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let mut src_chunk_idx = 0usize;
+                while !src_recs.is_empty() {
+                    let take = src_recs.len().min(MAX_SINGLE_VM_DEV_CHUNK_ROWS);
+                    let src_chunk: Vec<OcsfRecord> = src_recs.drain(..take).collect();
+                    let rec_ids: Vec<[u8; 16]> = src_chunk.iter().map(|r| r.id).collect();
+                    let single_id =
+                        crate::storage::behavior_ledger::deterministic_coalesced_deviation_segment_id(
+                            &dev_tenant,
+                            dev_day,
+                            src_chunk_idx,
+                            &[src.as_str()],
+                            &rec_ids,
+                        );
+                    src_chunk_idx += 1;
+                    if existing_ids.contains(&single_id) {
+                        continue;
+                    }
+                    for rec in src_chunk {
+                        surviving.push((Some(src.clone()), rec));
+                    }
+                }
+            }
+            items = surviving;
+            if items.is_empty() {
+                continue;
+            }
+        }
+        // P2-2: Deterministically sort BEFORE multi-chunk slicing so chunk boundaries and hashes
+        // are 100% invariant to input slice order.
+        items.sort_by(|a, b| {
+            a.1.event_time_ms
+                .cmp(&b.1.event_time_ms)
+                .then_with(|| a.1.id.cmp(&b.1.id))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut chunk_idx = 0usize;
+        while !items.is_empty() {
+            let take = items.len().min(MAX_SINGLE_VM_DEV_CHUNK_ROWS);
+            let chunk: Vec<(Option<String>, OcsfRecord)> = items.drain(..take).collect();
+            let bucket_rows = chunk.len();
+            let dev_seg_id = if has_src {
+                let src_refs: Vec<&str> = chunk
+                    .iter()
+                    .filter_map(|(src, _)| src.as_deref())
+                    .collect();
+                let rec_ids: Vec<[u8; 16]> = chunk.iter().map(|(_, r)| r.id).collect();
+                let id = crate::storage::behavior_ledger::deterministic_coalesced_deviation_segment_id(
+                    &dev_tenant,
+                    dev_day,
+                    chunk_idx,
+                    &src_refs,
+                    &rec_ids,
                 );
-                errors.push(format!("encode {dev_seg_id}: {err}"));
+                if existing_ids.contains(&id) {
+                    chunk_idx += 1;
+                    continue;
+                }
+                id
+            } else {
+                let dev_seq = SEG_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                format!(
+                    "live_c{}_d{dev_day}_{}_{dev_seq:04}",
+                    crate::storage::behavior_ledger::DEVIATION_CLASS_UID,
+                    now_ms()
+                )
+            };
+            chunk_idx += 1;
+            let dev_recs: Vec<OcsfRecord> = chunk.into_iter().map(|(_, r)| r).collect();
+            let dev_file_name = format!("{dev_seg_id}.seg");
+            let dev_path = dir.join(&dev_file_name);
+            let dev_wcfg = WriterConfig {
+                segment_id: dev_seg_id.clone(),
+                tenant_id: dev_tenant.clone(),
+                logical_path: Some(dev_path.to_string_lossy().into_owned()),
+                ..WriterConfig::default()
+            };
+            match SegmentWriter::write_to_vec(dev_recs, dev_wcfg) {
+                Ok((dev_bytes, dev_meta)) => {
+                    if let Err(err) = atomic_write_bytes(&dev_path, &dev_bytes) {
+                        tracing::error!(
+                            segment_id = %dev_seg_id,
+                            error = %format!("{err:#}"),
+                            "failed writing single-VM deviation .seg"
+                        );
+                        errors.push(format!("write {dev_seg_id}: {err:#}"));
+                    } else if let Err(err) = manifest.commit_segment(
+                        ManifestSegmentEntry::from_meta(&dev_meta, dev_file_name, TIER_L0),
+                        None,
+                    ) {
+                        let _ = fs::remove_file(&dev_path);
+                        tracing::error!(
+                            segment_id = %dev_seg_id,
+                            error = %format!("{err:#}"),
+                            "failed committing single-VM deviation .seg"
+                        );
+                        errors.push(format!("commit {dev_seg_id}: {err:#}"));
+                    } else {
+                        persisted_rows = persisted_rows.saturating_add(bucket_rows);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        segment_id = %dev_seg_id,
+                        error = %format!("{err:#}"),
+                        "failed encoding single-VM deviation .seg"
+                    );
+                    errors.push(format!("encode {dev_seg_id}: {err:#}"));
+                }
             }
         }
     }
@@ -21387,7 +22021,7 @@ impl LiveIngestPipeline {
                     behavior_ledger.mark_pending_deviations_persisted();
                     if let Err(err) = behavior_ledger.publish_local_checkpoint(now_ms()) {
                         tracing::warn!(
-                            error = %err,
+                            error = %format!("{err:#}"),
                             "single-VM behavior ledger post-replay checkpoint publish failed"
                         );
                         bhl_dirty.store(true, Ordering::Release);
@@ -21396,7 +22030,7 @@ impl LiveIngestPipeline {
                 Err(err) => {
                     tracing::error!(
                         deviation_count = replayed_devs.len(),
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "single-VM failed persisting startup replayed behavioral deviations; retaining pending deviations and preserving .bhd deltas"
                     );
                     behavior_ledger.retain_unpersisted_deviations(replayed_devs);
@@ -21639,19 +22273,20 @@ impl LiveIngestPipeline {
                             // forever or `Some(d)` = finite `d` days) intact across hot-only
                             // runtime updates (`set_retention_days`); inherit live hot retention
                             // ONLY when cold retention was explicitly omitted (`None`).
-                            cold_cfg.retention_days = match decode_live_cold_retention_policy(
-                                cold_policy_atomic.load(Ordering::Acquire),
-                            ) {
-                                Some(0) => 0,
-                                Some(days) => days,
-                                None => cold_retention_days_atomic.load(Ordering::Acquire),
+                            let live_retention_days = || {
+                                decode_live_cold_retention_policy(
+                                    cold_policy_atomic.load(Ordering::Acquire),
+                                )
+                                .unwrap_or_else(|| cold_retention_days_atomic.load(Ordering::Acquire))
                             };
+                            cold_cfg.retention_days = live_retention_days();
                             let opts = ColdTierOptions::from_config(&cold_cfg, cold_gc_grace);
-                            match run_cold_tier_cycle_coordinated(
+                            match run_cold_tier_cycle_with_live_retention(
                                 &cold_manifest,
                                 &cold_cfg,
                                 cstore.as_ref(),
                                 &opts,
+                                &live_retention_days,
                                 ts,
                             ) {
                                 Ok(rep) => {
@@ -21808,7 +22443,7 @@ impl LiveIngestPipeline {
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            tracing::error!("background disk-pressure FIFO guard failed: {err}");
+                            tracing::error!("background disk-pressure FIFO guard failed: {err:#}");
                         }
                     }
                 };
@@ -21828,7 +22463,7 @@ impl LiveIngestPipeline {
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            tracing::error!("background pending_delete sweep failed: {err}");
+                            tracing::error!("background pending_delete sweep failed: {err:#}");
                         }
                     }
                 };
@@ -21907,7 +22542,7 @@ impl LiveIngestPipeline {
                             }
                             Err(err) => {
                                 l0_failed = true;
-                                tracing::error!("background L0->L1 compaction failed: {err}");
+                                tracing::error!("background L0->L1 compaction failed: {err:#}");
                             }
                         }
                     }
@@ -21991,7 +22626,7 @@ impl LiveIngestPipeline {
                                 }
                             }
                             Err(err) => {
-                                tracing::error!("background L1->L2 compaction failed: {err}");
+                                tracing::error!("background L1->L2 compaction failed: {err:#}");
                             }
                         }
                     }
@@ -22059,7 +22694,7 @@ impl LiveIngestPipeline {
                             }
                             Ok(_) => {}
                             Err(err) => {
-                                tracing::error!("background TTL retention eviction failed: {err}");
+                                tracing::error!("background TTL retention eviction failed: {err:#}");
                             }
                         }
                     }
@@ -22184,6 +22819,11 @@ impl LiveIngestPipeline {
             0
         };
         let prev_folded_gen = Arc::new(AtomicU64::new(initial_prev_gen));
+        let hot_tail_ring: Option<Arc<HotTailRing>> = config
+            .hot_tail
+            .enabled
+            .then(|| Arc::new(HotTailRing::new("single-vm", config.hot_tail.clone())));
+        let flusher_hot_tail_ring = hot_tail_ring.clone();
         let prev_publish_io_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
         let prev_publish_state: Arc<Mutex<PrevalencePublishState>> =
             Arc::new(Mutex::new(PrevalencePublishState::default()));
@@ -22195,6 +22835,7 @@ impl LiveIngestPipeline {
         // scrubbed snapshot, and hot-swap `flusher_enricher`!
         {
             let weak_flush = Arc::downgrade(&flush_tx_arc);
+            let weak_hot_tail_ring = hot_tail_ring.as_ref().map(Arc::downgrade);
             let weak_prev = Arc::downgrade(&prev_builder_arc);
             let weak_sources = Arc::downgrade(&prev_sources);
             let weak_folded_gen = Arc::downgrade(&prev_folded_gen);
@@ -22211,8 +22852,26 @@ impl LiveIngestPipeline {
             let weak_ed_erasure_gen = Arc::downgrade(&entity_dir_erasure_gen);
             let gdpr_data_dir = config.data_dir.clone();
             let hook: GdprLiveHook = Arc::new(move |rules: &CompiledGdprRules| {
+                if let Some(ring) = weak_hot_tail_ring
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    for tenant in rules.by_tenant.keys() {
+                        ring.purge_tenant_for_gdpr(tenant);
+                    }
+                }
                 if let Some(ft) = weak_flush.upgrade() {
                     flush_via_channel(&ft, LIVE_FLUSH_NOW_TIMEOUT)?;
+                }
+                // Fable R2-P0-1: Purge hot-tail ring AGAIN after `flush_via_channel` finishes so
+                // any periodic hot-tail encode interleaved before the flush drained is purged too!
+                if let Some(ring) = weak_hot_tail_ring
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    for tenant in rules.by_tenant.keys() {
+                        ring.purge_tenant_for_gdpr(tenant);
+                    }
                 }
                 let io_arc = weak_io_lock.upgrade();
                 let _io_guard = match io_arc.as_ref() {
@@ -22453,6 +23112,12 @@ impl LiveIngestPipeline {
             manifest.set_gdpr_entity_dir_sync(Some(Arc::clone(&entity_dir_publish_io_lock)));
         }
         let flusher_spill_dir = shared_spill_dir;
+        let prev_rev_seq = Arc::new(AtomicU64::new(1));
+        let handle_prev_builder = Arc::clone(&prev_builder_arc);
+        let handle_prev_sources = Arc::clone(&prev_sources);
+        let handle_prev_folded_gen = Arc::clone(&prev_folded_gen);
+        let handle_prev_publish_io_lock = Arc::clone(&prev_publish_io_lock);
+        let handle_prev_rev_seq = Arc::clone(&prev_rev_seq);
         let flusher_ed_builder = Arc::clone(&entity_dir_builder_arc);
         let flusher_ed_io_lock = Arc::clone(&entity_dir_publish_io_lock);
         let flusher_ed_journal_lock = Arc::clone(&entity_dir_fdr_journal_lock);
@@ -22465,6 +23130,22 @@ impl LiveIngestPipeline {
             Arc::new(Mutex::new(initial_parser_registry));
         let flusher_parser_registry = Arc::clone(&parser_registry_arc);
         let flusher_status = Arc::clone(&disk_pressure_status);
+        let adaptive_flush = Arc::new(crate::storage::adaptive_flush::AdaptiveFlushTuner::new(
+            crate::storage::adaptive_flush::AdaptiveFlushConfig {
+                base_flush_secs: config.flush_secs,
+                base_flush_rows: config.flush_rows,
+                flush_secs_pinned: config.flush_secs_pinned,
+                flush_rows_pinned: config.flush_rows_pinned,
+                max_adaptive_flush_rows: config.max_adaptive_flush_rows,
+                hot_tail_enabled: config.hot_tail.enabled,
+                hot_tail_max_flush_secs: crate::storage::adaptive_flush::resolve_hot_tail_max_flush_secs(
+                    config.hot_tail_max_adaptive_flush_secs,
+                    config.hot_tail.grace_secs,
+                ),
+            },
+        ));
+        let flusher_adaptive_flush = Arc::clone(&adaptive_flush);
+        let sink_adaptive_flush = Arc::clone(&adaptive_flush);
         let flusher_cfg = config.clone();
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let flusher_shutdown = Arc::clone(&shutdown_requested);
@@ -22487,6 +23168,8 @@ impl LiveIngestPipeline {
                     wal_seqs: Vec<u64>,
                     wal_batches: Vec<(u64, u64)>,
                     first_event_at: Instant,
+                    flush_id: Option<String>,
+                    hot_tail_emitted_rows: usize,
                 }
 
                 struct InflightDropGuard {
@@ -22535,9 +23218,9 @@ impl LiveIngestPipeline {
                 let max_retry_bytes = (max_buffered_bytes / 2)
                     .max(16 * 1024 * 1024)
                     .min(max_buffered_bytes);
-                let flush_thresh = flusher_cfg.flush_rows.max(1);
-                let flush_interval =
-                    Duration::from_secs(flusher_cfg.flush_secs).max(Duration::from_millis(100));
+                let initial_flush_interval =
+                    Duration::from_secs(flusher_adaptive_flush.effective_flush_secs())
+                        .max(Duration::from_millis(100));
                 let prev_publish_interval = Duration::from_secs(
                     flusher_cfg
                         .prevalence_publish_secs
@@ -22545,7 +23228,19 @@ impl LiveIngestPipeline {
                         .unwrap_or_else(configured_prevalence_publish_secs),
                 )
                 .max(Duration::from_millis(100));
-                let poll_tick = flush_interval.min(Duration::from_millis(100));
+                let poll_tick = initial_flush_interval.min(Duration::from_millis(100));
+                let mut last_tuner_tick = Instant::now();
+                let hot_tail_chunk_interval = Duration::from_millis(
+                    flusher_cfg
+                        .hot_tail
+                        .chunk_interval_ms
+                        .clamp(
+                            crate::storage::hot_tail::MIN_HOT_TAIL_CHUNK_MS,
+                            crate::storage::hot_tail::MAX_HOT_TAIL_CHUNK_MS,
+                        ),
+                );
+                let hot_tail_chunk_max_rows = flusher_cfg.hot_tail.chunk_max_rows.max(1);
+                let mut last_hot_tail_emit = Instant::now();
                 let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
                 let (retry_tx, retry_rx) = mpsc::sync_channel::<FailedFlush>(8);
                 let retry_pending = Arc::new(AtomicUsize::new(0));
@@ -22555,7 +23250,6 @@ impl LiveIngestPipeline {
                 let inflight_bytes = Arc::new(AtomicUsize::new(0));
                 let prev_publish_inflight = Arc::new(AtomicBool::new(false));
                 let ed_publish_inflight = Arc::new(AtomicBool::new(false));
-                let prev_rev_seq = Arc::new(AtomicU64::new(1));
 
                 let spawn_write = |mut recs: Vec<OcsfRecord>,
                                    wal_seqs: Vec<u64>,
@@ -22564,6 +23258,8 @@ impl LiveIngestPipeline {
                                    class_uid: u32,
                                    utc_day: i64,
                                    is_live: bool,
+                                   flush_id: Option<String>,
+                                   hot_tail_emitted_rows: usize,
                                    compact_tx_ref: &mpsc::SyncSender<()>| {
                     let flush_bytes: usize = recs
                         .iter()
@@ -22623,6 +23319,7 @@ impl LiveIngestPipeline {
                     let max_retry_bytes_c = max_retry_bytes;
                     let max_buffered_bytes_c = max_buffered_bytes;
                     let gdpr_c = Arc::clone(&flusher_gdpr);
+                    let hot_tail_ring_c = flusher_hot_tail_ring.clone();
                     let compact_tx_c = compact_tx_ref.clone();
                     let compact_thresh = flusher_cfg.compact_threshold;
                     let l2_thresh = flusher_cfg.l2_compact_threshold;
@@ -22634,16 +23331,28 @@ impl LiveIngestPipeline {
                         const FLUSH_BASE_BACKOFF_MS: u64 = 50;
 
                         let _guard = inflight_guard;
+                        // Fable P0-1: Capture `expected_gdpr_epoch` BEFORE reading `gdpr_rules` so
+                        // a concurrent GDPR erase cannot be bypassed by an in-flight pre-seal
+                        // hot-tail encode!
+                        let pre_seal_gdpr_epoch = hot_tail_ring_c.as_ref().map(|r| r.gdpr_epoch());
                         // Strip transient `_nano_tenant_id` marker from every record BEFORE
                         // segment serialization so customer OCSF JSON stays completely clean!
                         for rec in &mut recs {
                             rec.strip_internal_tenant_id();
                         }
                         let gdpr_rules = gdpr_c.current();
+                        let mut gdpr_modified = false;
                         if !gdpr_rules.is_empty() {
                             let (dropped, redacted) =
                                 gdpr_rules.apply_to_records(&tenant_id, &mut recs);
                             if dropped > 0 || redacted > 0 {
+                                gdpr_modified = true;
+                                // Fable R2-P0-1: Always bump `gdpr_epoch` via `purge_tenant_for_gdpr`
+                                // on BOTH partial and full bucket erasure so remote mirrors purge
+                                // any pre-scrub chunk immediately!
+                                if let Some(ref ring) = hot_tail_ring_c {
+                                    ring.purge_tenant_for_gdpr(&tenant_id);
+                                }
                                 tracing::info!(
                                     tenant_id = %tenant_id,
                                     dropped,
@@ -22652,6 +23361,12 @@ impl LiveIngestPipeline {
                                 );
                             }
                             if recs.is_empty() {
+                                if let Some(ref ring) = hot_tail_ring_c {
+                                    ring.purge_tenant_for_gdpr(&tenant_id);
+                                    if let Some(ref fid) = flush_id {
+                                        ring.purge_flush_id(fid);
+                                    }
+                                }
                                 // Every row was erased: nothing to write. WAL replay applies the
                                 // same rules, so the batches can be acked.
                                 if let Some(ref w) = wal_c {
@@ -22660,6 +23375,28 @@ impl LiveIngestPipeline {
                                     }
                                 }
                                 return;
+                            }
+                        }
+                        if !gdpr_modified {
+                            if let (Some(ref ring), Some(ref fid)) = (&hot_tail_ring_c, &flush_id) {
+                                if recs.len() > hot_tail_emitted_rows {
+                                    let max_rows = ring.config().chunk_max_rows.max(1);
+                                    for sub in recs[hot_tail_emitted_rows..].chunks(max_rows) {
+                                        let tail = sub.to_vec();
+                                        let ver = tail
+                                            .first()
+                                            .map(|r| r.ocsf_version)
+                                            .unwrap_or(OcsfVersion::V1_10);
+                                        let _ = ring.append_records_chunk_fenced(
+                                            fid,
+                                            &tenant_id,
+                                            class_uid,
+                                            ver,
+                                            tail,
+                                            pre_seal_gdpr_epoch,
+                                        );
+                                    }
+                                }
                             }
                         }
                         // Capture per-artifact `source_type_id` attribution BEFORE `recs` moves
@@ -22799,6 +23536,7 @@ impl LiveIngestPipeline {
                                 meta.tenant_id.clone(),
                                 class_uid,
                                 utc_day,
+                                flush_id.clone(),
                             ) {
                                 totals_c.flush_healthy.store(false, Ordering::Release);
                             }
@@ -22939,7 +23677,7 @@ impl LiveIngestPipeline {
                                                 tracing::error!(
                                                     segment_id = %seg_id,
                                                     deviation_count = all_devs.len(),
-                                                    error = %err,
+                                                    error = %format!("{err:#}"),
                                                     "single-VM failed persisting emitted behavioral deviations; deferring checkpoint and preserving .bhd deltas"
                                                 );
                                                 bhl_c.retain_unpersisted_deviations(all_devs);
@@ -22967,7 +23705,7 @@ impl LiveIngestPipeline {
                                             if let Err(err) = bhl_c.publish_local_checkpoint(ts_now)
                                             {
                                                 tracing::warn!(
-                                                    error = %err,
+                                                    error = %format!("{err:#}"),
                                                     "single-VM behavior ledger local checkpoint publish failed"
                                                 );
                                             } else {
@@ -22979,7 +23717,7 @@ impl LiveIngestPipeline {
                                 Err(err) => {
                                     tracing::error!(
                                         segment_id = %seg_id,
-                                        error = %err,
+                                        error = %format!("{err:#}"),
                                         "single-VM behavior ledger fold_delta failed"
                                     );
                                 }
@@ -22990,7 +23728,8 @@ impl LiveIngestPipeline {
                         // manifest BEFORE calling `wal.ack_batches`, retrying transient manifest
                         // commit failures with bounded exponential backoff!
                         let entry = ManifestSegmentEntry::from_meta(&meta, file_name, TIER_L0)
-                            .with_parser_revisions(&seg_parser_revisions);
+                            .with_parser_revisions(&seg_parser_revisions)
+                            .with_flush_id(flush_id.clone());
                         let mut commit_err: Option<anyhow::Error> = None;
                         for attempt in 1..=FLUSH_MAX_ATTEMPTS {
                             match manifest_c.commit_segment_with_wal_batches(
@@ -22999,6 +23738,11 @@ impl LiveIngestPipeline {
                                 wal_batches.clone(),
                             ) {
                                 Ok(_) => {
+                                    if let (Some(ref ring), Some(ref fid)) =
+                                        (&hot_tail_ring_c, &flush_id)
+                                    {
+                                        ring.mark_flush_committed(fid, now_ms());
+                                    }
                                     if let Some(ref pf) = prev_file_name {
                                         mark_prevalence_manifest_committed(&pub_state_c, pf);
                                     }
@@ -23051,6 +23795,7 @@ impl LiveIngestPipeline {
                                 meta.tenant_id.clone(),
                                 class_uid,
                                 utc_day,
+                                flush_id.clone(),
                             ) {
                                 totals_c.flush_healthy.store(false, Ordering::Release);
                             }
@@ -23185,9 +23930,18 @@ impl LiveIngestPipeline {
                                         wal_seqs: Vec::new(),
                                         wal_batches: Vec::new(),
                                         first_event_at: now_inst,
+                                        flush_id: None,
+                                        hot_tail_emitted_rows: 0,
                                     });
                                 if bucket.records.is_empty() {
                                     bucket.first_event_at = now_inst;
+                                    bucket.hot_tail_emitted_rows = 0;
+                                    if flusher_hot_tail_ring.is_some() && bucket.flush_id.is_none() {
+                                        bucket.flush_id = Some(format!(
+                                            "single-vm:{}",
+                                            crate::storage::catalog::generate_ulid(now_ms())
+                                        ));
+                                    }
                                 }
                                 bucket.wal_seqs.push(wref.file_seq);
                             }
@@ -23215,9 +23969,18 @@ impl LiveIngestPipeline {
                                     wal_seqs: Vec::new(),
                                     wal_batches: Vec::new(),
                                     first_event_at: now_inst,
+                                    flush_id: None,
+                                    hot_tail_emitted_rows: 0,
                                 });
                             if bucket.records.is_empty() {
                                 bucket.first_event_at = now_inst;
+                                bucket.hot_tail_emitted_rows = 0;
+                                if flusher_hot_tail_ring.is_some() && bucket.flush_id.is_none() {
+                                    bucket.flush_id = Some(format!(
+                                        "single-vm:{}",
+                                        crate::storage::catalog::generate_ulid(now_ms())
+                                    ));
+                                }
                             }
                             bucket.records.push(rec);
                             bucket.bytes = bucket.bytes.saturating_add(rec_bytes);
@@ -23256,6 +24019,7 @@ impl LiveIngestPipeline {
                             flusher_totals
                                 .peak_buffered_rows
                                 .fetch_max(*cur_buffered, Ordering::Relaxed);
+                            let flush_thresh = flusher_adaptive_flush.effective_flush_rows().max(1);
                             if bucket.records.len() >= flush_thresh
                                 || bucket.bytes >= single_bucket_max_bytes
                             {
@@ -23263,6 +24027,8 @@ impl LiveIngestPipeline {
                                 let freed_bytes = std::mem::take(&mut bucket.bytes);
                                 let wseqs = std::mem::take(&mut bucket.wal_seqs);
                                 let mut wbatches = std::mem::take(&mut bucket.wal_batches);
+                                let fid = bucket.flush_id.take();
+                                let emitted = std::mem::take(&mut bucket.hot_tail_emitted_rows);
                                 // R2 B7: this segment holds part of the current WAL batch's rows
                                 // for this bucket; mark exactly that part so a crash before the
                                 // rest commits does not replay it again. FABLE wave 1: as a
@@ -23318,6 +24084,8 @@ impl LiveIngestPipeline {
                                     key.1,
                                     key.3,
                                     true,
+                                    fid,
+                                    emitted,
                                     &compact_tx,
                                 );
                             }
@@ -23347,6 +24115,8 @@ impl LiveIngestPipeline {
                                 let freed_bytes = std::mem::take(&mut bucket.bytes);
                                 let wseqs = std::mem::take(&mut bucket.wal_seqs);
                                 let wbatches = std::mem::take(&mut bucket.wal_batches);
+                                let fid = bucket.flush_id.take();
+                                let emitted = std::mem::take(&mut bucket.hot_tail_emitted_rows);
                                 *cur_buffered = cur_buffered.saturating_sub(recs.len());
                                 *total_buffered_bytes =
                                     total_buffered_bytes.saturating_sub(freed_bytes);
@@ -23361,6 +24131,8 @@ impl LiveIngestPipeline {
                                     lkey.1,
                                     lkey.3,
                                     true,
+                                    fid,
+                                    emitted,
                                     &compact_tx,
                                 );
                             }
@@ -23415,6 +24187,7 @@ impl LiveIngestPipeline {
                             to_retry.push(f);
                         }
                         for f in to_retry {
+                            let emitted = f.recs.len();
                             spawn_write(
                                 f.recs,
                                 f.wal_seqs,
@@ -23423,6 +24196,8 @@ impl LiveIngestPipeline {
                                 f.class_uid,
                                 f.utc_day,
                                 true,
+                                f.flush_id,
+                                emitted,
                                 &compact_tx,
                             );
                         }
@@ -23473,6 +24248,8 @@ impl LiveIngestPipeline {
                                     let freed_bytes = std::mem::take(&mut bucket.bytes);
                                     let wseqs = std::mem::take(&mut bucket.wal_seqs);
                                     let wbatches = std::mem::take(&mut bucket.wal_batches);
+                                    let fid = bucket.flush_id.take();
+                                    let emitted = std::mem::take(&mut bucket.hot_tail_emitted_rows);
                                     cur_buffered = cur_buffered.saturating_sub(recs.len());
                                     total_buffered_bytes =
                                         total_buffered_bytes.saturating_sub(freed_bytes);
@@ -23484,6 +24261,8 @@ impl LiveIngestPipeline {
                                         key.1,
                                         key.3,
                                         true,
+                                        fid,
+                                        emitted,
                                         &compact_tx,
                                     );
                                 }
@@ -23547,12 +24326,137 @@ impl LiveIngestPipeline {
                         }
                     }
 
-                    // Periodic time-based flush (`--flush-secs`, default 2s) so even low-rate live
-                    // events appear in the UI within ~2 seconds!
+                    // 1 Hz live EWMA adaptive flush controller tick (NAN-6211).
+                    let now_tuner = Instant::now();
+                    if now_tuner.saturating_duration_since(last_tuner_tick) >= Duration::from_secs(1) {
+                        let wal_bytes = flusher_wal
+                            .as_ref()
+                            .map(|w| w.total_wal_bytes())
+                            .unwrap_or(0);
+                        let dp = flusher_status.snapshot();
+                        let disk_under_pressure = flusher_adaptive_flush.update_disk_pressure_latch(
+                            dp.ingest_backpressured,
+                            dp.fs_total_bytes,
+                            dp.fs_used_pct,
+                            flusher_cfg.disk_pressure.high_water_pct,
+                            flusher_cfg.disk_pressure.low_water_pct,
+                        );
+                        // NAN-6266: Pass queued + retry-queued bucket bytes (excluding already-taken
+                        // in-flight sealing writes that are already draining) so normal sealing
+                        // concurrency never trips `buf_pressure` and slams adaptive flush cadence
+                        // back to 5s, while write-failure retry pileups still engage `80%` pressure.
+                        let queued_buffered_bytes = total_buffered_bytes
+                            .saturating_add(retry_queued_bytes.load(Ordering::Acquire));
+                        let hot_tail_sample = flusher_hot_tail_ring
+                            .as_ref()
+                            .map(|r| crate::storage::adaptive_flush::HotTailPressureSample {
+                                uncommitted_bytes: r.uncommitted_bytes(),
+                                max_ring_bytes: r.max_ring_bytes(),
+                                uncommitted_chunks: r.uncommitted_chunks(),
+                                max_chunks: r.max_chunks(),
+                            })
+                            .unwrap_or_default();
+                        flusher_adaptive_flush.sample_adaptive_flush_tick_with_hot_tail(
+                            now_tuner,
+                            wal_bytes,
+                            flusher_cfg.disk_pressure.max_wal_bytes,
+                            queued_buffered_bytes,
+                            max_buffered_bytes,
+                            disk_under_pressure,
+                            hot_tail_sample,
+                        );
+                        last_tuner_tick = now_tuner;
+                    }
+
+                    // NAN-6224: Emit immutable hot-tail `.seg` chunks on `chunk_interval_ms` or
+                    // `chunk_max_rows` (zero work when `flusher_hot_tail_ring` is `None`!).
+                    if let Some(ref ring) = flusher_hot_tail_ring {
+                        let time_due = last_hot_tail_emit.elapsed() >= hot_tail_chunk_interval;
+                        let any_rows_due = !time_due
+                            && buckets.values().any(|b| {
+                                b.records.len().saturating_sub(b.hot_tail_emitted_rows)
+                                    >= hot_tail_chunk_max_rows
+                            });
+                        if time_due || any_rows_due {
+                            // Fable P0-1: Capture `expected_gdpr_epoch` BEFORE reading
+                            // `flusher_gdpr.current()` and snapshotting buffered rows, and track
+                            // every spawned hot-tail encode with `InflightDropGuard` so
+                            // `flush_via_channel` / GDPR hook waits for all in-flight encodes!
+                            let expected_gdpr_epoch = ring.gdpr_epoch();
+                            let gdpr_rules = flusher_gdpr.current();
+                            let max_rows = hot_tail_chunk_max_rows.max(1);
+                            for ((tenant_id, class_uid, ocsf_version, _utc_day), bucket) in
+                                buckets.iter_mut()
+                            {
+                                let unemitted =
+                                    bucket.records.len().saturating_sub(bucket.hot_tail_emitted_rows);
+                                if unemitted == 0
+                                    || (!time_due && unemitted < hot_tail_chunk_max_rows)
+                                {
+                                    continue;
+                                }
+                                let fid = bucket.flush_id.get_or_insert_with(|| {
+                                    format!(
+                                        "single-vm:{}",
+                                        crate::storage::catalog::generate_ulid(now_ms())
+                                    )
+                                });
+                                let mut slice = bucket.records[bucket.hot_tail_emitted_rows..].to_vec();
+                                bucket.hot_tail_emitted_rows = bucket.records.len();
+                                if !gdpr_rules.is_empty() {
+                                    let _ = gdpr_rules.apply_to_records(tenant_id, &mut slice);
+                                }
+                                // Fable P1-1: Split large slices into `<= chunk_max_rows` batches
+                                // so single chunks never exceed the 16 MiB wire frame cap!
+                                for sub in slice.chunks(max_rows) {
+                                    if sub.is_empty() {
+                                        continue;
+                                    }
+                                    let ring_c = Arc::clone(ring);
+                                    let fid_c = fid.clone();
+                                    let tid_c = tenant_id.clone();
+                                    let cid_c = *class_uid;
+                                    let ver_c = *ocsf_version;
+                                    let sub_vec = sub.to_vec();
+                                    inflight.fetch_add(1, Ordering::AcqRel);
+                                    let ht_guard = InflightDropGuard {
+                                        count: Arc::clone(&inflight),
+                                        bytes: Arc::clone(&inflight_bytes),
+                                        charged: 0,
+                                    };
+                                    pool.spawn(move || {
+                                        let _ht_guard = ht_guard;
+                                        let _ = ring_c.append_records_chunk_fenced(
+                                            &fid_c,
+                                            &tid_c,
+                                            cid_c,
+                                            ver_c,
+                                            sub_vec,
+                                            Some(expected_gdpr_epoch),
+                                        );
+                                    });
+                                }
+                            }
+                            if time_due {
+                                last_hot_tail_emit = Instant::now();
+                            }
+                        }
+                    }
+
+                    // Periodic flush check (`--flush-secs` OR live `effective_flush_rows` threshold):
+                    // ensures low-rate events appear promptly AND already-buffered buckets drain
+                    // immediately when `effective_flush_rows` snaps down under pressure without
+                    // waiting for new ingest or a high pinned `flush_secs`!
+                    let flush_thresh = flusher_adaptive_flush.effective_flush_rows().max(1);
+                    let flush_interval =
+                        Duration::from_secs(flusher_adaptive_flush.effective_flush_secs())
+                            .max(Duration::from_millis(100));
                     let due_keys: Vec<(String, u32, OcsfVersion, i64)> = buckets
                         .iter()
                         .filter(|(_, b)| {
-                            !b.records.is_empty() && b.first_event_at.elapsed() >= flush_interval
+                            !b.records.is_empty()
+                                && (b.records.len() >= flush_thresh
+                                    || b.first_event_at.elapsed() >= flush_interval)
                         })
                         .map(|(k, _)| k.clone())
                         .collect();
@@ -23569,6 +24473,8 @@ impl LiveIngestPipeline {
                                 let freed_bytes = std::mem::take(&mut bucket.bytes);
                                 let wseqs = std::mem::take(&mut bucket.wal_seqs);
                                 let wbatches = std::mem::take(&mut bucket.wal_batches);
+                                let fid = bucket.flush_id.take();
+                                let emitted = std::mem::take(&mut bucket.hot_tail_emitted_rows);
                                 cur_buffered = cur_buffered.saturating_sub(recs.len());
                                 total_buffered_bytes =
                                     total_buffered_bytes.saturating_sub(freed_bytes);
@@ -23580,6 +24486,8 @@ impl LiveIngestPipeline {
                                     key.1,
                                     key.3,
                                     true,
+                                    fid,
+                                    emitted,
                                     &compact_tx,
                                 );
                             }
@@ -23724,6 +24632,8 @@ impl LiveIngestPipeline {
                         class_uid,
                         utc_day,
                         false,
+                        bucket.flush_id,
+                        bucket.hot_tail_emitted_rows,
                         &compact_tx,
                     );
                 }
@@ -23781,7 +24691,7 @@ impl LiveIngestPipeline {
                 {
                     if let Err(err) = flusher_bhl.publish_local_checkpoint(now_ms()) {
                         tracing::warn!(
-                            error = %err,
+                            error = %format!("{err:#}"),
                             "single-VM behavior ledger final shutdown checkpoint failed"
                         );
                     }
@@ -23820,10 +24730,11 @@ impl LiveIngestPipeline {
         let sink_shutdown = Arc::clone(&shutdown_requested);
         let sink_max_wal_bytes = config.disk_pressure.max_wal_bytes;
         let tx_mu = Mutex::new(tx);
-        let sink: FallibleIngestSink = Arc::new(move |batch: Vec<OcsfRecord>| {
+        let sink: FallibleIngestSink = Arc::new(move |mut batch: Vec<OcsfRecord>| {
             if batch.is_empty() {
                 return Ok(());
             }
+            crate::storage::json_depth::limit_records_json_depth(&mut batch);
             if sink_shutdown.load(Ordering::Acquire) {
                 return Err("live ingest pipeline shutting down".to_string());
             }
@@ -23858,12 +24769,14 @@ impl LiveIngestPipeline {
             } else {
                 None
             };
+            let batch_len = batch.len();
             let guard = tx_mu
                 .lock()
                 .map_err(|_| "live ingest channel mutex poisoned".to_string())?;
             guard
                 .send((wal_ref, batch))
                 .map_err(|_| "live ingest flusher channel closed".to_string())?;
+            sink_adaptive_flush.record_ingested_rows(batch_len);
             Ok(())
         });
 
@@ -23873,6 +24786,7 @@ impl LiveIngestPipeline {
             manifest,
             wal,
             disk_pressure_status,
+            adaptive_flush,
             otel_store: Arc::new(Mutex::new(None)),
             parser_registry: parser_registry_arc,
             flush_tx: flush_tx_arc,
@@ -23895,8 +24809,14 @@ impl LiveIngestPipeline {
             entity_dir_publish_state,
             entity_dir_rev_seq,
             entity_dir_erasure_gen,
+            prev_builder: handle_prev_builder,
+            prev_sources: handle_prev_sources,
+            prev_folded_gen: handle_prev_folded_gen,
+            prev_publish_io_lock: handle_prev_publish_io_lock,
+            prev_rev_seq: handle_prev_rev_seq,
             behavior_ledger,
             enricher: handle_enricher,
+            hot_tail_ring,
             _manifest_lock: manifest_lock,
             recovery,
         };
@@ -25505,6 +26425,7 @@ mod tests {
             source_type_names: BTreeMap::new(),
             cold_uri: None,
             parser_revisions: BTreeMap::new(),
+            flush_id: None,
         });
         manifest.pending_delete.push(PendingDeleteEntry {
             file_name: "live_c1007_pending.seg".into(),
@@ -28941,6 +29862,7 @@ mod tests {
                 source_type_names: BTreeMap::from([(11, "windows_sysmon_ocsf".to_string())]),
                 cold_uri: None,
                 parser_revisions: BTreeMap::new(),
+                flush_id: None,
             };
             coord.commit_segment(entry, None).unwrap();
         }
@@ -29497,6 +30419,48 @@ mod tests {
     // ---------------------------------------------------------------------------------------
     // R2 bug 2: back-parse vs L0->L1 compaction race (intermittent `reparsed=0`)
     // ---------------------------------------------------------------------------------------
+
+    /// f290: the `message` of a parsed event is text its sender chose. A reparse must not feed it
+    /// to a parser as if it were the raw log; unparsed rows are still reparsed from `message`.
+    #[test]
+    fn f290_reparse_does_not_treat_message_of_a_parsed_event_as_the_raw_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = ManifestCoordinator::open(tmp.path()).unwrap();
+        let base = now_ms() - 60_000;
+        let forged = r#"{"reparse_kind":"custom_auth","account":"forged-admin"}"#;
+        let row = |n: u64, class_uid: u32, payload: Value| {
+            let id = mint_uuidv8(base, class_uid, 1, n);
+            let mut r = make_quarantined_reparse_record(id, base, base, "custom_win_auth", "");
+            r.class_uid = class_uid;
+            r.payload = payload;
+            r
+        };
+        let parsed = json!({ "class_uid": 1007, "process": { "name": "evil.exe" }, "message": forged });
+        let unparsed = json!({ "class_uid": 0, "message": forged.replace("forged-admin", "real") });
+        write_committed_segment(&coord, tmp.path(), "f290_a", DEFAULT_TENANT_ID, vec![row(1, 1007, parsed)]);
+        write_committed_segment(&coord, tmp.path(), "f290_b", DEFAULT_TENANT_ID, vec![row(2, 0, unparsed)]);
+        for class_uid in [1007, 0] {
+            let opts = ReparseOptions {
+                source_type: Some("custom_win_auth".into()),
+                class_uid: Some(class_uid),
+                gc_grace_secs: 0,
+                ..ReparseOptions::default()
+            };
+            reparse_segments_coordinated(&coord, &r2_bug2_registry(), &opts).unwrap();
+        }
+        let mut seen: Vec<String> = coord
+            .snapshot()
+            .segments
+            .iter()
+            .flat_map(|e| {
+                let r = SegmentReader::open_local(tmp.path().join(&e.file_name)).unwrap();
+                read_all_records_from_segment(&r).unwrap()
+            })
+            .map(|r| format!("{} {}{}", r.class_uid, r.payload["process"]["name"], r.payload["user"]["name"]))
+            .collect();
+        seen.sort();
+        assert_eq!(seen, [r#"1007 "evil.exe"null"#, r#"3002 null"real""#]);
+    }
 
     /// Five L0 segments x 2 class_uid 0 rows of `custom_win_auth` in one UTC day.
     fn r2_bug2_seed(coord: &ManifestCoordinator, data_dir: &Path, base: i64) {
@@ -30361,7 +31325,7 @@ mod tests {
 
         let compiled = CompiledGdprRules::compile(&[p.clone()]);
         let m = &compiled.by_tenant["t"][0];
-        let hit = |text: &str| TenantGdprMatcher::matches_text_value(text, &m.drop_values_lower, &m.drop_hashes);
+        let hit = |text: &str| TenantGdprMatcher::text_fit(text, &m.drop_values_lower, &m.drop_hashes) == Fit::Exact;
         assert!(hit("login by dan.smith@corp.example from vpn"));
         assert!(hit("DAN.SMITH@CORP.EXAMPLE"));
         assert!(hit("conn 10.0.0.1:443 open"));
@@ -30374,11 +31338,63 @@ mod tests {
         let compiled = CompiledGdprRules::compile(&[red]);
         let m = &compiled.by_tenant["t"][0];
         let mut text = Value::String("mail from Dan.Smith@corp.example to 10.0.0.10 and 10.0.0.1".into());
-        assert!(scrub_unmapped_in_place(&mut text, &[], &m.redact_hashes));
+        assert!(scrub_unmapped_in_place(&mut text, &[], &m.redact_hashes, &mut false));
         assert_eq!(
             text,
             Value::String(format!("mail from {GDPR_REDACTED_PLACEHOLDER} to 10.0.0.10 and {GDPR_REDACTED_PLACEHOLDER}"))
         );
+    }
+
+    /// NAN-6332: the entity directory loses the subject's records and nobody else's, by plain
+    /// value and by hash.
+    #[test]
+    fn nan6332_gdpr_entity_directory_loses_only_the_subject() {
+        use crate::storage::entity_directory::{EntityDirectoryBuilder, PgUserRegistryInput};
+        let person = |n: u32, username: &str, email: &str| PgUserRegistryInput {
+            external_id: Some(format!("S-1-5-21-7-{n}")),
+            username: username.into(),
+            upn: None,
+            email: Some(email.into()),
+            display_name: None,
+            department: None,
+            title: None,
+        };
+        let plain = GdprErasureRule {
+            rule_id: String::new(),
+            tenant_id: "t".into(),
+            subject_values: vec!["alice@corp.local".into()],
+            subject_hashes: Vec::new(),
+            subject_lengths: Vec::new(),
+            created_at_ms: 0,
+            mode: GdprErasureMode::DropMatchingRows,
+            subject_hash_alg: None,
+        };
+        for rule in [plain.to_persisted(), plain] {
+            let compiled = CompiledGdprRules::compile(&[rule]);
+            let mut dir = EntityDirectoryBuilder::new(30);
+            dir.apply_pg_user_registry(
+                "t",
+                vec![
+                    person(1, "alice", "Alice@Corp.Local"),
+                    person(2, "mary", "mary.alice@corp.local"),
+                    person(3, "alice2", "alice@corp.local.example"),
+                    person(4, "bob", "bob@corp.local"),
+                ],
+                (1, 4),
+                1_760_000_000_000,
+            );
+            assert!(dir.scrub_gdpr_with(|t, v| compiled.value_matches(t, v)) > 0);
+            // The two longer addresses stay, and they are counted.
+            assert!(compiled.unclear_count() >= 2);
+            compiled.reset_unclear(0);
+            // A second pass finds nothing more, so all that is left belongs to other people.
+            assert_eq!(dir.scrub_gdpr_with(|t, v| compiled.value_matches(t, v)), 0);
+            let mut left = |email: &str| dir.scrub_gdpr_with(|_, v| v.eq_ignore_ascii_case(email)) > 0;
+            assert!(!left("alice@corp.local"));
+            for other in ["mary.alice@corp.local", "alice@corp.local.example", "bob@corp.local"] {
+                assert!(left(other), "{other}");
+            }
+        }
     }
 
     #[test]
@@ -34667,7 +35683,9 @@ mod rc17_ws1_compaction_tests {
         assert_eq!(snap.stats.hot_rows, 5);
         assert_eq!(snap.stats.hot_bytes, good_bytes);
         assert_eq!(snap.total_rows, 5);
-        assert_eq!(store.unreadable_segment_count(), 1);
+        // A file that is gone is reported as missing, not as corrupt (#10972).
+        assert_eq!(store.missing_segments(), vec!["l0_missing.seg".to_string()]);
+        assert_eq!(store.unreadable_segment_count(), 0);
     }
 
     #[test]
@@ -34766,6 +35784,7 @@ mod rc17_ws1_compaction_tests {
             DEFAULT_TENANT_ID.to_string(),
             1007,
             21_900,
+            None,
         ));
         assert_eq!(pending.load(Ordering::Acquire), 1);
         assert!(queued_bytes.load(Ordering::Acquire) > 1);
@@ -34786,6 +35805,7 @@ mod rc17_ws1_compaction_tests {
             DEFAULT_TENANT_ID.to_string(),
             1007,
             21_900,
+            None,
         ));
         assert_eq!(pending.load(Ordering::Acquire), 1);
         assert_eq!(dropped.load(Ordering::Acquire), 1);
@@ -36190,6 +37210,135 @@ mod rc17_ws1_compaction_tests {
         }
     }
 
+    /// NAN-6368: an admin changes the retention while a cycle is between its upload and its deletes.
+    #[test]
+    fn nan_6368_cold_cycle_deletes_with_the_retention_that_applies_now() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectMeta, ObjectStore};
+        use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+        /// Sets `days` after an upload, or after the n-th delete.
+        struct AdminStore {
+            inner: InMemoryObjectStore,
+            days: Arc<AtomicU32>,
+            on_put: Option<u32>,
+            on_delete: Option<(usize, u32)>,
+            deletes: AtomicUsize,
+            coord: Arc<ManifestCoordinator>,
+        }
+        impl AdminStore {
+            fn set(&self, days: u32) {
+                self.days.store(days, Ordering::Release);
+                self.coord.update_retention_days(days).unwrap();
+            }
+        }
+        impl ObjectStore for AdminStore {
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                let meta = self.inner.put(key, data)?;
+                if let Some(days) = self.on_put {
+                    self.set(days);
+                }
+                Ok(meta)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, etag)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                self.inner.delete(key)?;
+                let n = self.deletes.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Some((at, days)) = self.on_delete {
+                    if n == at {
+                        self.set(days);
+                    }
+                }
+                Ok(())
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let now = now_ms();
+        // (retention at the start, change after the upload, change after the n-th delete,
+        //  ages that are left after this cycle, and after the next one)
+        type Case = (u32, Option<u32>, Option<(usize, u32)>, &'static [i64], &'static [i64]);
+        let cases: [Case; 6] = [
+            (30, None, None, &[10, 20], &[10, 20]),
+            (30, Some(60), None, &[10, 20, 40, 50], &[10, 20, 40, 50]),
+            (30, Some(0), None, &[10, 20, 40, 50, 70], &[10, 20, 40, 50, 70]),
+            (30, None, Some((1, 0)), &[10, 20, 40, 50], &[10, 20, 40, 50]),
+            (30, Some(15), None, &[10], &[10]),
+            (30, None, Some((1, 15)), &[10, 20], &[10]),
+        ];
+        for (start, on_put, on_delete, left_now, left_next) in cases {
+            let ctx = format!("{start} days, {on_put:?}, {on_delete:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let coord = Arc::new(ManifestCoordinator::open(dir.path()).unwrap());
+            let days = Arc::new(AtomicU32::new(start));
+            let cfg = ColdTierConfig::local(dir.path().join("cold"), 7, start);
+            coord.update_cold_tier_config(&cfg).unwrap();
+            let opts = ColdTierOptions {
+                eligible_tiers: ColdEligibleTiers::AnyTier,
+                ..ColdTierOptions::from_config(&cfg, 0)
+            };
+            let add = |age: i64| {
+                let file = format!("age_{age}.seg");
+                let rec = super::tests::make_record(now - age * MS_PER_DAY, 1007, 1, "sysmon", age as u64, "h", "10.0.0.1", "m");
+                let wcfg = WriterConfig { segment_id: format!("{age}"), ..WriterConfig::default() };
+                let (meta, _) = write_segment_atomic_with_sidecar(dir.path().join(&file), vec![rec], wcfg).unwrap();
+                coord.commit_segment(ManifestSegmentEntry::from_meta(&meta, file, TIER_L2), None).unwrap();
+            };
+            // Cold objects from earlier cycles, oldest first; no retention yet.
+            [70, 50, 40, 20].into_iter().for_each(add);
+            let store = AdminStore {
+                inner: InMemoryObjectStore::new(),
+                days: Arc::clone(&days),
+                on_put: None,
+                on_delete,
+                deletes: AtomicUsize::new(0),
+                coord: Arc::clone(&coord),
+            };
+            let keep_all = || 0;
+            run_cold_tier_cycle_with_live_retention(&coord, &cfg, &store, &opts, &keep_all, now).unwrap();
+            assert_eq!(coord.snapshot().cold_segments.len(), 4, "{ctx}");
+            assert_eq!(coord.snapshot().cold_tier.retention_days, start, "{ctx}");
+
+            let store = AdminStore { on_put, ..store };
+            add(10);
+            let live = || days.load(Ordering::Acquire);
+            let check = |want: &[i64], when: &str| {
+                let snap = coord.snapshot();
+                let mut ages: Vec<i64> = snap.cold_segments.iter().map(|c| c.segment_id.parse().unwrap()).collect();
+                ages.sort_unstable();
+                assert_eq!(ages, want, "{ctx}, {when}");
+                for c in &snap.cold_segments {
+                    store.head(&c.object_key).unwrap_or_else(|e| panic!("{ctx}, {when}: object is gone: {e}"));
+                }
+                assert_eq!(store.list_prefix("").unwrap().len(), want.len(), "{ctx}, {when}: objects");
+                assert_eq!(snap.cold_tier.retention_days, live(), "{ctx}, {when}: manifest");
+            };
+            run_cold_tier_cycle_with_live_retention(&coord, &cfg, &store, &opts, &live, now).unwrap();
+            check(left_now, "this cycle");
+            // The next cycle uploads nothing, so it goes through `record_cold_tier_run`; `cfg` still
+            // holds the old retention.
+            run_cold_tier_cycle_with_live_retention(&coord, &cfg, &store, &opts, &live, now).unwrap();
+            check(left_next, "next cycle");
+        }
+    }
+
     #[test]
     fn entity_directory_single_vm_fold_publish_enrich_and_gdpr_erasure() {
         use serde_json::json;
@@ -37513,6 +38662,7 @@ mod rc17_ws1_compaction_tests {
             custom_privileged: None,
             definition_id: None,
             definition_version: None,
+            subject_display: None,
         };
 
         let before_pub = now_ms();
@@ -37541,40 +38691,1036 @@ mod rc17_ws1_compaction_tests {
             .iter()
             .filter(|s| s.class_uid == DEVIATION_CLASS_UID)
             .collect();
-        assert_eq!(dev_segs.len(), 5, "expected 5 distinct deviation bucket segments");
+        // NAN-6220 + P2-1: deviations within a flush coalesce per `(tenant, utc_day, has_src)` so
+        // ad-hoc `None`-source deviations are isolated from deterministic `Some(src)` buckets:
+        // flush1 emits 3 segments (tenant-a [alice], tenant-a [carol/None], tenant-b [bob]) and
+        // flush2 emits 2 segments (tenant-a [dave], tenant-b [erin/None]) = 5 segments total!
+        assert_eq!(
+            dev_segs.len(),
+            5,
+            "expected 5 (tenant, utc_day, has_src) deviation segments across 2 flushes"
+        );
 
         let mut seen_uids = HashSet::new();
         let mut seen_ids = HashSet::new();
+        let mut total_recs = 0usize;
         for seg in dev_segs {
             let path = tmp.path().join(&seg.file_name);
             let reader = SegmentReader::open_local(&path).unwrap();
             let recs = read_all_records_from_segment(&reader).unwrap();
-            assert_eq!(recs.len(), 1);
-            let rec = &recs[0];
-            let uid = rec.payload["metadata"]["uid"].as_str().unwrap().to_string();
-            assert!(
-                seen_uids.insert(uid.clone()),
-                "same-ms deviations across buckets/flushes MUST NEVER collide on metadata.uid: {uid}"
-            );
-            assert!(
-                seen_ids.insert(rec.id),
-                "same-ms deviations across buckets/flushes MUST NEVER collide on UUIDv8 id"
-            );
-            assert!(
-                rec.ingest_time_ms >= before_pub && rec.ingest_time_ms <= after_pub,
-                "deviation ingest_time_ms ({}) MUST reflect publish wall-clock [{before_pub}, {after_pub}], not stale {stale_ingest_ts}",
-                rec.ingest_time_ms
-            );
-            assert_eq!(
-                rec.event_time_ms, same_event_ts,
-                "event_time_ms MUST preserve original event time"
-            );
-            assert_eq!(
-                rec.payload["time"].as_i64(),
-                Some(same_event_ts),
-                "OCSF payload.time MUST preserve original event time unchanged"
-            );
+            assert!(!recs.is_empty());
+            for rec in &recs {
+                total_recs += 1;
+                let uid = rec.payload["metadata"]["uid"].as_str().unwrap().to_string();
+                assert!(
+                    seen_uids.insert(uid.clone()),
+                    "same-ms deviations across buckets/flushes MUST NEVER collide on metadata.uid: {uid}"
+                );
+                assert!(
+                    seen_ids.insert(rec.id),
+                    "same-ms deviations across buckets/flushes MUST NEVER collide on UUIDv8 id"
+                );
+                assert!(
+                    rec.ingest_time_ms >= before_pub && rec.ingest_time_ms <= after_pub,
+                    "deviation ingest_time_ms ({}) MUST reflect publish wall-clock [{before_pub}, {after_pub}], not stale {stale_ingest_ts}",
+                    rec.ingest_time_ms
+                );
+                assert_eq!(
+                    rec.event_time_ms, same_event_ts,
+                    "event_time_ms MUST preserve original event time"
+                );
+                assert_eq!(
+                    rec.payload["time"].as_i64(),
+                    Some(same_event_ts),
+                    "OCSF payload.time MUST preserve original event time unchanged"
+                );
+            }
         }
+        assert_eq!(total_recs, 5);
         assert_eq!(seen_uids.len(), 5);
+
+        // NAN-6220 Single-VM coalescing + exact crash-replay dedup check: 50 distinct source
+        // segments in the same `(tenant, utc_day)` coalesce into ONE L0 segment, and replaying
+        // the exact same batch (even shuffled + alongside a `None`-source deviation, P2-1/P2-2)
+        // skips cleanly without emitting a duplicate deterministic segment!
+        let batch50: Vec<DeviationRecord> = (0..50usize)
+            .map(|i| mk_dev("tenant-coalesce", &format!("user-{i}"), Some(&format!("src-seg-{i:03}"))))
+            .collect();
+        let w_first = persist_single_vm_deviations(tmp.path(), &manifest, &batch50).unwrap();
+        assert_eq!(w_first, 50);
+        let snap_coalesce = manifest.snapshot();
+        let coalesced_segs: Vec<_> = snap_coalesce
+            .segments
+            .iter()
+            .filter(|s| s.class_uid == DEVIATION_CLASS_UID && s.tenant_id == "tenant-coalesce")
+            .collect();
+        assert_eq!(
+            coalesced_segs.len(),
+            1,
+            "50 distinct source segments on same (tenant, utc_day) must coalesce into 1 L0 segment"
+        );
+        assert_eq!(coalesced_segs[0].row_count, 50);
+        assert!(coalesced_segs[0].segment_id.starts_with("dev_b_"));
+
+        let mut replay_mixed: Vec<DeviationRecord> = batch50.iter().rev().cloned().collect();
+        replay_mixed.push(mk_dev("tenant-coalesce", "adhoc-none-user", None));
+        let w_replay = persist_single_vm_deviations(tmp.path(), &manifest, &replay_mixed).unwrap();
+        assert_eq!(
+            w_replay, 1,
+            "P2-1/P2-2: reversed exact replay + 1 None-source deviation must skip all 50 deterministic rows and emit ONLY the 1 ad-hoc None-source row"
+        );
+        let snap_after_mixed = manifest.snapshot();
+        let coalesced_det_count = snap_after_mixed
+            .segments
+            .iter()
+            .filter(|s| {
+                s.class_uid == DEVIATION_CLASS_UID
+                    && s.tenant_id == "tenant-coalesce"
+                    && s.segment_id.starts_with("dev_b_")
+            })
+            .count();
+        assert_eq!(
+            coalesced_det_count, 1,
+            "P2-1: None-source deviation MUST NOT poison deterministic dev_b_* dedup"
+        );
+
+        // P2-3: Single-VM pre-checkpoint crash recovery skips already-committed single-source
+        // `dev_b_*` L0 segments when `>= 2` live flushes replay together!
+        let dev_a = mk_dev("tenant-p2-3", "user-a", Some("live-src-a"));
+        let dev_b = mk_dev("tenant-p2-3", "user-b", Some("live-src-b"));
+        let dev_c = mk_dev("tenant-p2-3", "user-c", Some("live-src-c"));
+        assert_eq!(
+            persist_single_vm_deviations(tmp.path(), &manifest, std::slice::from_ref(&dev_a))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            persist_single_vm_deviations(tmp.path(), &manifest, std::slice::from_ref(&dev_b))
+                .unwrap(),
+            1
+        );
+        let p2_3_count_before = manifest
+            .snapshot()
+            .segments
+            .iter()
+            .filter(|s| s.class_uid == DEVIATION_CLASS_UID && s.tenant_id == "tenant-p2-3")
+            .count();
+        assert_eq!(p2_3_count_before, 2);
+
+        // Crash before checkpoint -> boot replays `[A, B]` together -> MUST emit 0 new segments!
+        let w_ab =
+            persist_single_vm_deviations(tmp.path(), &manifest, &[dev_a.clone(), dev_b.clone()])
+                .unwrap();
+        assert_eq!(
+            w_ab, 0,
+            "P2-3: pre-checkpoint replay of already-committed [A, B] must emit 0 duplicate rows"
+        );
+        let p2_3_after_ab = manifest
+            .snapshot()
+            .segments
+            .iter()
+            .filter(|s| s.class_uid == DEVIATION_CLASS_UID && s.tenant_id == "tenant-p2-3")
+            .count();
+        assert_eq!(p2_3_after_ab, 2);
+
+        // Crash before checkpoint with new delta `C` -> boot replays `[C, B, A]` -> MUST emit ONLY `C`!
+        let w_abc = persist_single_vm_deviations(
+            tmp.path(),
+            &manifest,
+            &[dev_c, dev_b, dev_a],
+        )
+        .unwrap();
+        assert_eq!(
+            w_abc, 1,
+            "P2-3: pre-checkpoint replay of [C, B, A] must skip already-committed A & B and emit only C"
+        );
+        let snap_p2_3 = manifest.snapshot();
+        let p2_3_segs: Vec<_> = snap_p2_3
+            .segments
+            .iter()
+            .filter(|s| s.class_uid == DEVIATION_CLASS_UID && s.tenant_id == "tenant-p2-3")
+            .collect();
+        assert_eq!(p2_3_segs.len(), 3);
+        assert_eq!(p2_3_segs.iter().map(|s| s.row_count).sum::<u64>(), 3);
+    }
+
+    #[test]
+    fn nan_6200_compaction_partition_error_chain_and_l2_isolation_under_shared_dir_reclaim() {
+        // 1. Verify `{err:#}` preserves the full `anyhow` root-cause chain that `%err` stripped
+        //    on `NANO-SERVER-36` / `NANO-SERVER-37`, while `run_compaction_partitions_parallel`
+        //    isolates failing partitions in both single-worker and multi-worker modes.
+        let nested_err: anyhow::Error = anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No such file or directory",
+        ))
+        .context("atomic rename .l2_c6003_d20813.seg.tmp -> l2_c6003_d20813.seg")
+        .context("compaction partition tenant=default class_uid=6003 day=20813 tier=l2->l2");
+        let outer_only = format!("{nested_err}");
+        let full_chain = format!("{nested_err:#}");
+        assert!(
+            !outer_only.contains("No such file or directory"),
+            "sanity: Display (%err) omits inner cause"
+        );
+        assert!(
+            full_chain.contains("compaction partition tenant=default class_uid=6003 day=20813 tier=l2->l2")
+                && full_chain.contains("atomic rename")
+                && full_chain.contains("No such file or directory"),
+            "alternate Display (err:#) must preserve full cause chain: {full_chain}"
+        );
+
+        for workers in [1usize, 2] {
+            let rep = run_compaction_partitions_parallel("compactor-l2", workers, vec![0usize, 1], |i| {
+                if i == 0 {
+                    Err(anyhow::Error::from(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "simulated missing tmp file",
+                    ))
+                    .context("compaction partition tenant=default class_uid=6003 day=20813 tier=l2->l2"))
+                } else {
+                    Ok(CompactionReport {
+                        groups_compacted: 1,
+                        ..Default::default()
+                    })
+                }
+            })
+            .expect("partition failure must be isolated rather than aborting caller");
+            assert_eq!(rep.partitions_failed, 1, "workers={workers}");
+            assert_eq!(rep.groups_compacted, 1, "workers={workers}");
+        }
+
+        // 2. End-to-end Single-VM regression: run L2->L2 compaction on `class_uid = 6003` in the
+        //    SAME shared `data_dir` while `BehaviorLedgerHandle::publish_local_checkpoint` runs
+        //    under tight `disk_cap_bytes`, proving behavior disk-cap reclaim NEVER unlinks active
+        //    `.l2_c6003_*.seg.tmp.*` files out from under `compactor-l2`!
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = ManifestCoordinator::open(tmp.path()).unwrap();
+        let base_ts = 20_813i64 * 86_400_000 + 3_600_000;
+        for seg_idx in 0..5u64 {
+            let seg_id = format!("l2_c6003_d20813_seed_{seg_idx:02}");
+            let file_name = format!("{seg_id}.seg");
+            let path = tmp.path().join(&file_name);
+            let recs: Vec<OcsfRecord> = (0..40u64)
+                .map(|r| {
+                    let ts = base_ts + (seg_idx as i64) * 60_000 + (r as i64) * 100;
+                    make_ocsf_rec(
+                        ts,
+                        6003,
+                        1,
+                        seg_idx * 1_000 + r + 1,
+                        &format!("{seg_id}-row-{r}"),
+                    )
+                })
+                .collect();
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                &path,
+                recs,
+                WriterConfig {
+                    segment_id: seg_id,
+                    tenant_id: "default".to_string(),
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            let entry = ManifestSegmentEntry::from_meta(&meta, file_name, TIER_L2);
+            coord.commit_segment(entry, None).unwrap();
+        }
+
+        let mut bhl_budget =
+            nano_budget::RuntimeResourceBudget::for_testing(4 * nano_budget::GIB, 2)
+                .behavior_ledger_budget();
+        bhl_budget.disk_cap_bytes = 256 * 1024;
+        let bhl = Arc::new(
+            crate::storage::behavior_ledger::BehaviorLedgerHandle::open_or_create(
+                tmp.path(),
+                crate::storage::behavior_ledger::BehaviorLedgerConfig {
+                    budget: bhl_budget,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut delta = crate::storage::behavior_ledger::SegmentBehaviorDelta {
+            segment_id: "shared-dir-seg-0".into(),
+            tenant_id: "default".into(),
+            erasure_generation: 0,
+            min_event_time_ms: base_ts,
+            max_event_time_ms: base_ts,
+            max_ingest_time_ms: base_ts,
+            learn_only: true,
+            ..Default::default()
+        };
+        for i in 0..200u32 {
+            delta.edges.push(crate::storage::behavior_ledger::BehaviorEdgeDelta {
+                relation: crate::storage::behavior_ledger::BehaviorRelation::AuthUserAsn,
+                subject: format!("shared-u-{i:03}@corp.example"),
+                object: format!("as{}", 64_512 + i),
+                source_name: "okta".into(),
+                count: 2,
+                first_event_time_ms: base_ts,
+                last_event_time_ms: base_ts,
+                max_ingest_time_ms: base_ts,
+                flags: 0,
+                max_volume_q: 0,
+                max_lexical_perplexity: 0.0,
+                fast_lane_slot_counts: [0; crate::storage::behavior_ledger::FAST_LANE_SLOTS],
+                exemplar_uids: Vec::new(),
+                sample_src_ip: None,
+                sample_device_hostname: None,
+            });
+        }
+        let _ = bhl.fold_delta(&delta).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let bhl_bg = Arc::clone(&bhl);
+        let bg = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let _ = bhl_bg.publish_local_checkpoint(base_ts + 500_000);
+                std::thread::yield_now();
+            }
+        });
+
+        let opts = CompactionOptions {
+            gc_grace_secs: 0,
+            compaction_workers: Some(2),
+            ..CompactionOptions::default()
+        };
+        let rep = compact_l1_segments_with_options(&coord, 2, 10_000, &opts)
+            .expect("L2->L2 compaction must succeed cleanly alongside behavior_ledger publish");
+        stop.store(true, Ordering::Release);
+        let _ = bg.join();
+
+        assert_eq!(rep.partitions_failed, 0, "compactor-l2 must have zero failed partitions");
+        assert_eq!(rep.groups_compacted, 1, "expected 5 small L2 segments to merge into 1");
+        assert_eq!(rep.l2_segments_removed, 5);
+        assert_eq!(rep.l2_segments_written, 1);
+    }
+
+    #[test]
+    fn nan_6200_compaction_and_checkpoint_error_logs_preserve_full_cause_chains() {
+        fn strip_top_level_test_modules(src: &str) -> &str {
+            let mut offset = 0usize;
+            let mut prev_was_cfg_test = false;
+            let mut cfg_test_start = 0usize;
+            for line in src.split_inclusive('\n') {
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                if prev_was_cfg_test && trimmed.starts_with("mod ") {
+                    return &src[..cfg_test_start];
+                }
+                if trimmed == "#[cfg(test)]" {
+                    prev_was_cfg_test = true;
+                    cfg_test_start = offset;
+                } else {
+                    prev_was_cfg_test = false;
+                }
+                offset += line.len();
+            }
+            src
+        }
+
+        /// Advance past a Rust string literal (`"..."` / `b"..."`), raw string literal
+        /// (`r"..."` / `r#"..."#` / `br#"..."#`), char literal (`'x'` / `'\''` — never lifetimes
+        /// like `'a`), line comment (`//...`), or nested block comment (`/* ... */`).
+        /// Returns `Some((end_idx, newlines_crossed))` if a literal/comment starts at `i`.
+        fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+            let len = bytes.len();
+            if i >= len {
+                return None;
+            }
+            // Line comment `// ...`
+            if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                let mut j = i + 2;
+                while j < len && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                return Some((j, 0));
+            }
+            // Nested block comment `/* ... */`
+            if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                let mut j = i + 2;
+                let mut depth = 1usize;
+                let mut nl = 0usize;
+                while j < len && depth > 0 {
+                    if bytes[j] == b'\n' {
+                        nl += 1;
+                        j += 1;
+                    } else if bytes[j] == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+                        depth += 1;
+                        j += 2;
+                    } else if bytes[j] == b'*' && j + 1 < len && bytes[j + 1] == b'/' {
+                        depth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some((j, nl));
+            }
+            // Raw string: `r#*"..."#*` or `br#*"..."#*` (not part of a larger identifier)
+            let raw_start = if bytes[i] == b'r'
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+            {
+                Some(i + 1)
+            } else if bytes[i] == b'b'
+                && i + 1 < len
+                && bytes[i + 1] == b'r'
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+            {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut j) = raw_start {
+                let mut hashes = 0usize;
+                while j < len && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    j += 1;
+                    let mut nl = 0usize;
+                    while j < len {
+                        if bytes[j] == b'\n' {
+                            nl += 1;
+                        } else if bytes[j] == b'"' {
+                            let mut h = 0usize;
+                            while h < hashes && j + 1 + h < len && bytes[j + 1 + h] == b'#' {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                return Some((j + 1 + hashes, nl));
+                            }
+                        }
+                        j += 1;
+                    }
+                    return Some((len, nl));
+                }
+            }
+            // Normal / byte string literal `"..."` or `b"..."`
+            let str_quote = if bytes[i] == b'"' {
+                Some(i)
+            } else if bytes[i] == b'b'
+                && i + 1 < len
+                && bytes[i + 1] == b'"'
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(q) = str_quote {
+                let mut j = q + 1;
+                let mut nl = 0usize;
+                let mut escaped = false;
+                while j < len {
+                    let b = bytes[j];
+                    if b == b'\n' {
+                        nl += 1;
+                    }
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        return Some((j + 1, nl));
+                    }
+                    j += 1;
+                }
+                return Some((len, nl));
+            }
+            // Char / byte char literal: `'x'`, `'\''`, `'\n'`, `'\x7f'`, `'\u{1234}'`, `b')'`
+            // Distinguish from lifetimes (`'a`, `'static`) by verifying a closing `'` follows!
+            let char_quote = if bytes[i] == b'\'' {
+                Some(i)
+            } else if bytes[i] == b'b'
+                && i + 1 < len
+                && bytes[i + 1] == b'\''
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(q) = char_quote {
+                if q + 2 < len && bytes[q + 1] == b'\\' {
+                    let mut j = q + 2;
+                    if j < len {
+                        j += 1; // escaped char
+                    }
+                    while j < len && j <= q + 12 && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'\'' {
+                        return Some((j + 1, 0));
+                    }
+                } else if q + 1 < len && bytes[q + 1] != b'\n' {
+                    // Decode single UTF-8 char length (1..=4 bytes) and check for closing `'`.
+                    let ch_len = match bytes[q + 1] {
+                        0x00..=0x7F => 1,
+                        0xC0..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        _ => 4,
+                    };
+                    if q + 1 + ch_len < len && bytes[q + 1 + ch_len] == b'\'' {
+                        return Some((q + 2 + ch_len, 0));
+                    }
+                }
+            }
+            None
+        }
+
+        fn extract_tracing_calls(src: &str, macros: &[&str]) -> Vec<(usize, String)> {
+            let bytes = src.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0usize;
+            let mut line_no = 1usize;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    line_no += 1;
+                    i += 1;
+                    continue;
+                }
+                if let Some((next_i, nl)) = skip_rust_non_code(bytes, i) {
+                    line_no += nl;
+                    i = next_i;
+                    continue;
+                }
+                let matched = macros
+                    .iter()
+                    .find(|m| bytes[i..].starts_with(m.as_bytes()))
+                    .copied();
+                if let Some(m) = matched {
+                    let start_line = line_no;
+                    let mut j = i + m.len();
+                    let mut depth = 1usize;
+                    while j < bytes.len() && depth > 0 {
+                        if bytes[j] == b'\n' {
+                            line_no += 1;
+                            j += 1;
+                            continue;
+                        }
+                        if let Some((next_j, nl)) = skip_rust_non_code(bytes, j) {
+                            line_no += nl;
+                            j = next_j;
+                            continue;
+                        }
+                        if bytes[j] == b'(' {
+                            depth += 1;
+                        } else if bytes[j] == b')' {
+                            depth -= 1;
+                        }
+                        j += 1;
+                    }
+                    out.push((start_line, src[i..j].to_string()));
+                    i = j;
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        }
+
+        fn is_ident_char(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'_'
+        }
+
+        fn is_error_ident(ident: &str) -> bool {
+            let low = ident.to_ascii_lowercase();
+            low == "e" || low.ends_with("err") || low.ends_with("error")
+        }
+
+        fn has_bare_error_display(call: &str) -> Option<&'static str> {
+            let bytes = call.as_bytes();
+            // 1. Field syntax: `error = %err` or `err = %e` (excluding `%format!(...)` and
+            //    already-chained `*_chain` strings like `err_chain`).
+            let mut i = 0usize;
+            while i < bytes.len() {
+                // Scan string literals for bare `{e}` / `{*err}` / `{*error}` placeholders!
+                if let Some((next_i, _)) = skip_rust_non_code(bytes, i) {
+                    let slice = &call[i..next_i];
+                    if slice.starts_with('"')
+                        || slice.starts_with("b\"")
+                        || slice.starts_with("r\"")
+                        || slice.starts_with("r#")
+                        || slice.starts_with("br\"")
+                        || slice.starts_with("br#")
+                    {
+                        let sb = slice.as_bytes();
+                        let mut p = 0usize;
+                        while p < sb.len() {
+                            if sb[p] == b'{' {
+                                if p + 1 < sb.len() && sb[p + 1] == b'{' {
+                                    p += 2;
+                                    continue;
+                                }
+                                let mut q = p + 1;
+                                while q < sb.len() && is_ident_char(sb[q]) {
+                                    q += 1;
+                                }
+                                if q > p + 1 && q < sb.len() && sb[q] == b'}' {
+                                    let ident = &slice[p + 1..q];
+                                    if is_error_ident(ident) {
+                                        return Some(
+                                            "bare `{e}` / `{*err}` / `{*error}` placeholder strips anyhow cause chain",
+                                        );
+                                    }
+                                }
+                                p = q;
+                                continue;
+                            }
+                            p += 1;
+                        }
+                    }
+                    i = next_i;
+                    continue;
+                }
+                let field_kw = if bytes[i..].starts_with(b"error") {
+                    Some(5usize)
+                } else if bytes[i..].starts_with(b"err") {
+                    Some(3usize)
+                } else {
+                    None
+                };
+                if let Some(kw_len) = field_kw {
+                    let prev_ok = i == 0 || !is_ident_char(bytes[i - 1]);
+                    let next_idx = i + kw_len;
+                    let next_ok = next_idx < bytes.len() && !is_ident_char(bytes[next_idx]);
+                    if prev_ok && next_ok {
+                        let mut k = next_idx;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'=' {
+                            k += 1;
+                            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                            if k < bytes.len() && bytes[k] == b'%' {
+                                k += 1;
+                                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                    k += 1;
+                                }
+                                let ident_start = k;
+                                while k < bytes.len() && is_ident_char(bytes[k]) {
+                                    k += 1;
+                                }
+                                if k > ident_start {
+                                    let ident = &call[ident_start..k];
+                                    let rest = &bytes[k..];
+                                    if !rest.starts_with(b"!")
+                                        && !rest.starts_with(b"(")
+                                        && !ident.ends_with("_chain")
+                                    {
+                                        return Some("bare `error = %<ident>` strips anyhow cause chain");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+
+        // Self-check the detector (including raw strings, char literals, block comments, and
+        // arbitrary `{*err}` / `{*error}` placeholders) so a broken scanner can never silently pass.
+        assert!(has_bare_error_display(r#"tracing::error!(error = %err, "compaction failed");"#).is_some());
+        assert!(has_bare_error_display(r#"tracing::error!(err = %e, "checkpoint failed");"#).is_some());
+        assert!(has_bare_error_display(r#"tracing::error!("compaction failed: {err}");"#).is_some());
+        assert!(has_bare_error_display(r#"tracing::warn!("retrying after {first_err}");"#).is_some());
+        assert!(has_bare_error_display(r#"tracing::warn!("disk error: {io_error}");"#).is_some());
+        assert!(has_bare_error_display(r#"tracing::error!(error = %format!("{err:#}"), "compaction failed");"#).is_none());
+        assert!(has_bare_error_display(r#"tracing::error!(error = ?err, "compaction failed");"#).is_none());
+        assert!(has_bare_error_display(r#"tracing::error!("compaction failed: {err:#}");"#).is_none());
+        let lex_sample = r##"
+            /* tracing::error!(error = %err, "commented out"); */
+            let s = r#"tracing::error!(error = %err, "inside raw string")"#;
+            tracing::warn!(ch = ')', q = '"', /* nested /* comment */ */ error = %format!("{err:#}"), r#"raw ("paren") {err:#}"#);
+        "##;
+        let lexed = extract_tracing_calls(lex_sample, &["tracing::error!(", "tracing::warn!("]);
+        assert_eq!(lexed.len(), 1, "block comments and raw strings must be skipped cleanly");
+        assert!(has_bare_error_display(&lexed[0].1).is_none());
+
+        let mut violations = Vec::new();
+
+        // 1. Every production `tracing::error!` and `tracing::warn!` in `behavior_ledger.rs`.
+        let bhl_src = strip_top_level_test_modules(include_str!("behavior_ledger.rs"));
+        let bhl_calls = extract_tracing_calls(bhl_src, &["tracing::error!(", "tracing::warn!("]);
+        assert!(
+            bhl_calls.len() >= 20,
+            "expected >= 20 tracing::error!/warn! calls in behavior_ledger.rs, found {}",
+            bhl_calls.len()
+        );
+        for (line, call) in &bhl_calls {
+            if let Some(reason) = has_bare_error_display(call) {
+                violations.push(format!("behavior_ledger.rs:{line}: {reason}: {call}"));
+            }
+        }
+
+        // 2. Compaction / checkpoint / behavior-ledger `tracing::error!` and `tracing::warn!` in `live_store.rs`.
+        let live_src = strip_top_level_test_modules(include_str!("live_store.rs"));
+        let live_kws = [
+            "compaction",
+            "compacted",
+            "checkpoint",
+            "behavior ledger",
+            "behavioral deviations",
+            "deviation .seg",
+            "ttl retention",
+            "pending_delete",
+            "disk-pressure",
+        ];
+        let mut live_checked = 0usize;
+        for (line, call) in extract_tracing_calls(live_src, &["tracing::error!(", "tracing::warn!("]) {
+            let low = call.to_ascii_lowercase();
+            if live_kws.iter().any(|kw| low.contains(kw)) {
+                live_checked += 1;
+                if let Some(reason) = has_bare_error_display(&call) {
+                    violations.push(format!("live_store.rs:{line}: {reason}: {call}"));
+                }
+            }
+        }
+        assert!(
+            live_checked >= 20,
+            "expected >= 20 compaction/checkpoint tracing sites in live_store.rs, found {live_checked}"
+        );
+
+        // 3. Multi-VM compactor & Phase 1e/1c/1d/2 `tracing::error!` AND `tracing::warn!` sites in `catalog.rs`.
+        let cat_src = strip_top_level_test_modules(include_str!("catalog.rs"));
+        let cat_kws = [
+            "phase 1e",
+            "phase 1c",
+            "phase 1d",
+            "phase 2",
+            "behavior",
+            "checkpoint",
+            "compaction",
+            "compactor",
+        ];
+        let mut cat_checked = 0usize;
+        for (line, call) in extract_tracing_calls(cat_src, &["tracing::error!(", "tracing::warn!("]) {
+            let low = call.to_ascii_lowercase();
+            if cat_kws.iter().any(|kw| low.contains(kw)) {
+                cat_checked += 1;
+                if let Some(reason) = has_bare_error_display(&call) {
+                    violations.push(format!("catalog.rs:{line}: {reason}: {call}"));
+                }
+            }
+        }
+        assert!(
+            cat_checked >= 15,
+            "expected >= 15 Phase 1e/compactor tracing sites in catalog.rs, found {cat_checked}"
+        );
+
+        // 4. Multi-VM `run_compactor_daemon` & behavior-delta tracing sites in `multivm.rs`.
+        let mvm_src = strip_top_level_test_modules(include_str!("multivm.rs"));
+        let mvm_kws = ["compactor", "behavior delta"];
+        let mut mvm_checked = 0usize;
+        for (line, call) in extract_tracing_calls(mvm_src, &["tracing::error!(", "tracing::warn!("]) {
+            let low = call.to_ascii_lowercase();
+            if mvm_kws.iter().any(|kw| low.contains(kw)) {
+                mvm_checked += 1;
+                if let Some(reason) = has_bare_error_display(&call) {
+                    violations.push(format!("multivm.rs:{line}: {reason}: {call}"));
+                }
+            }
+        }
+        assert!(
+            mvm_checked >= 4,
+            "expected >= 4 compactor/behavior-delta tracing sites in multivm.rs, found {mvm_checked}"
+        );
+
+        assert!(
+            violations.is_empty(),
+            "Found tracing error/warn site(s) stripping anyhow cause chains (use `error = %format!(\"{{err:#}}\")` or `{{err:#}}`):\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn nan_6211_single_vm_live_ingest_exposes_adaptive_flush_metrics_and_preserves_pinned_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_cfg = LiveIngestConfig::new(dir.path());
+        assert!(default_cfg.flush_secs_pinned);
+        assert!(default_cfg.flush_rows_pinned);
+
+        let mut adaptive_cfg = LiveIngestConfig::new(dir.path()).with_adaptive_flush(true, true, 131_072);
+        adaptive_cfg.wal_enabled = false;
+        adaptive_cfg.compact_threshold = 0;
+        adaptive_cfg.l2_compact_threshold = 0;
+        let (sink, handle) = LiveIngestPipeline::start_fallible(adaptive_cfg, None, Default::default()).unwrap();
+        let rec = super::tests::make_record(now_ms(), 3002, 1, "test_auth", 1, "h1", "10.0.0.1", "ok");
+        sink(vec![rec]).unwrap();
+
+        let prom = handle.render_prometheus_metrics();
+        assert!(prom.contains("nanostore_ingest_ewma_eps "), "prom=\n{prom}");
+        assert!(
+            prom.contains("nanostore_ingest_effective_flush_secs 5\n"),
+            "prom=\n{prom}"
+        );
+        assert!(
+            prom.contains("nanostore_ingest_effective_flush_rows 65536\n"),
+            "prom=\n{prom}"
+        );
+        drop(sink);
+        let _ = handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn nan_6211_single_vm_flushes_already_buffered_bucket_immediately_on_pressure_row_snap_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = LiveIngestConfig::new(dir.path()).with_adaptive_flush(false, true, 131_072);
+        cfg.flush_secs = 3_600; // pinned high so age-based flush cannot fire during this test
+        cfg.wal_enabled = false;
+        cfg.compact_threshold = 0;
+        cfg.l2_compact_threshold = 0;
+        cfg.disk_pressure.high_water_pct = 80;
+        cfg.disk_pressure.low_water_pct = 70;
+        cfg.disk_pressure.emergency_pause_pct = 95;
+
+        let (sink, handle) =
+            LiveIngestPipeline::start_fallible(cfg, None, Default::default()).unwrap();
+
+        // Advance adaptive tuner to Medium (`effective_flush_rows == 131_072`) while `flush_secs`
+        // remains pinned at 3600s.
+        let mut sim_now = Instant::now();
+        for _ in 0..10 {
+            handle.adaptive_flush_tuner().record_ingested_rows(5_000);
+            sim_now += Duration::from_secs(1);
+            handle
+                .adaptive_flush_tuner()
+                .sample_adaptive_flush_tick(sim_now, 0, 0, 0, 0, false);
+        }
+        assert_eq!(handle.effective_flush_secs(), 3_600);
+        assert_eq!(handle.effective_flush_rows(), 131_072);
+
+        // Buffer 65,600 minimal records (`>= 65_536` low-tier threshold, `< 131_072` medium-tier
+        // threshold): must remain buffered because neither row cap nor 3600s age cap is reached.
+        let ts = 1_760_000_000_000i64; // fixed midday UTC so records never straddle UTC midnight
+        let batch: Vec<OcsfRecord> = (0..65_600u64)
+            .map(|i| OcsfRecord {
+                id: crate::types::mint_uuidv8(ts + (i as i64 % 1_000), 3002, 1, i + 1),
+                event_time_ms: ts + (i as i64 % 1_000),
+                ingest_time_ms: ts,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: 1,
+                source_type: "t".to_string(),
+                payload: serde_json::json!({"class_uid": 3002}),
+                wire_bytes: 20,
+                matched_rule_ids: Vec::new(),
+            })
+            .collect();
+        sink(batch).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            handle.manifest.snapshot().segments.is_empty(),
+            "65,600 rows (< 131,072) with flush_secs=3600 should stay buffered before pressure"
+        );
+
+        // Engage disk high-water pressure (85% >= 80%) with ZERO further ingest -> the 1 Hz loop
+        // MUST snap `effective_flush_rows` down to 65,536 and flush the buffered bucket!
+        handle
+            .disk_pressure_status()
+            .update_fs_emergency_watermark(
+                Some(FsDiskStats {
+                    total_bytes: 1_000_000,
+                    available_bytes: 150_000, // 85% used >= 80% high_water_pct
+                }),
+                95,
+            );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut flushed_rows = 0u64;
+        while Instant::now() < deadline {
+            flushed_rows = handle
+                .manifest
+                .snapshot()
+                .segments
+                .iter()
+                .map(|s| s.row_count)
+                .sum();
+            if flushed_rows >= 65_600 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(handle.effective_flush_rows(), 65_536);
+        assert_eq!(
+            flushed_rows, 65_600,
+            "already-buffered bucket must flush immediately once pressure snaps effective_flush_rows down"
+        );
+
+        drop(sink);
+        let _ = handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn nan_6247_single_vm_live_ingest_hot_tail_aware_adaptive_flush_and_ring_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ht_cfg = HotTailConfig::enabled_for_test();
+        ht_cfg.grace_secs = 60;
+        ht_cfg.max_ring_bytes = 64 * 1024;
+
+        let mut cfg = LiveIngestConfig::new(dir.path())
+            .with_adaptive_flush(true, true, 262_144)
+            .with_hot_tail(ht_cfg)
+            .with_hot_tail_max_adaptive_flush_secs(60);
+        cfg.wal_enabled = false;
+        cfg.compact_threshold = 0;
+        cfg.l2_compact_threshold = 0;
+
+        let (sink, handle) =
+            LiveIngestPipeline::start_fallible(cfg, None, Default::default()).unwrap();
+        assert_eq!(
+            handle.effective_flush_secs(),
+            20,
+            "Single-VM with Hot Tail ON + 60s cap starts at Low tier 20s (Single-VM + Multi-VM parity)"
+        );
+        let ring = handle.hot_tail_ring().expect("hot_tail_ring enabled");
+
+        // Ramp EWMA to High tier -> widens to 60s when Hot Tail ring has ample headroom.
+        let mut sim_now = Instant::now();
+        for _ in 0..15 {
+            handle.adaptive_flush_tuner().record_ingested_rows(30_000);
+            sim_now += Duration::from_secs(1);
+            handle
+                .adaptive_flush_tuner()
+                .sample_adaptive_flush_tick_with_hot_tail(
+                    sim_now,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    crate::storage::adaptive_flush::HotTailPressureSample {
+                        uncommitted_bytes: ring.uncommitted_bytes(),
+                        max_ring_bytes: ring.max_ring_bytes(),
+                        uncommitted_chunks: ring.uncommitted_chunks(),
+                        max_chunks: ring.max_chunks(),
+                    },
+                );
+        }
+        assert_eq!(handle.effective_flush_secs(), 60);
+
+        // Push uncommitted bytes past 75% of ring -> immediate snap back to 5s!
+        let ts = now_ms();
+        let mut emitted = 0u64;
+        while ring.uncommitted_bytes() * 100 < ring.max_ring_bytes() * 75 && emitted < 40 {
+            let batch: Vec<OcsfRecord> = (0..120u64)
+                .map(|i| {
+                    let mut r = super::tests::make_record(
+                        ts + (emitted * 1000 + i) as i64,
+                        3002,
+                        1,
+                        "single_vm_ht",
+                        emitted * 1000 + i + 1,
+                        "h1",
+                        "10.0.0.1",
+                        &format!("single-vm-payload-{emitted}-{i}-{}", "y".repeat(80)),
+                    );
+                    r.ocsf_version = OcsfVersion::V1_10;
+                    r
+                })
+                .collect();
+            let _ = ring
+                .append_records_chunk(
+                    &format!("sv-flush-{emitted}"),
+                    "default",
+                    3002,
+                    OcsfVersion::V1_10,
+                    batch,
+                )
+                .unwrap();
+            emitted += 1;
+        }
+        assert!(ring.uncommitted_bytes() * 100 >= ring.max_ring_bytes() * 75);
+        handle.adaptive_flush_tuner().record_ingested_rows(30_000);
+        sim_now += Duration::from_secs(1);
+        let snap = handle
+            .adaptive_flush_tuner()
+            .sample_adaptive_flush_tick_with_hot_tail(
+                sim_now,
+                0,
+                0,
+                0,
+                0,
+                false,
+                crate::storage::adaptive_flush::HotTailPressureSample {
+                    uncommitted_bytes: ring.uncommitted_bytes(),
+                    max_ring_bytes: ring.max_ring_bytes(),
+                    uncommitted_chunks: ring.uncommitted_chunks(),
+                    max_chunks: ring.max_chunks(),
+                },
+            );
+        assert!(snap.pressure_clamped);
+        assert_eq!(snap.hot_tail_uncommitted_chunks, ring.uncommitted_chunks());
+        assert_eq!(handle.effective_flush_secs(), 5);
+
+        drop(sink);
+        let _ = handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn nan_6247_fable_r2_auto_wal_cap_credits_existing_wal_and_floors_at_min_wal_cap() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        // 1. Fresh 128 GiB WAL PVC (120 GiB avail, 0 existing) -> 25% = 32 GiB.
+        let cap_128g = auto_wal_cap_bytes_for_budget(
+            nano_budget::DiskBudget {
+                total_bytes: 128 * GIB,
+                available_bytes: 120 * GIB,
+            },
+            0,
+        );
+        assert_eq!(cap_128g, 32 * GIB);
+        assert!(validate_wal_sizing(cap_128g, None).is_ok());
+
+        // 2. Warm restart on 32 GiB PVC with 30 GiB un-replayed WAL and 100 MiB free ->
+        //    credits existing WAL back -> full 25% = 8 GiB (NOT slashed to 100 MiB!).
+        let cap_warm = auto_wal_cap_bytes_for_budget(
+            nano_budget::DiskBudget {
+                total_bytes: 32 * GIB,
+                available_bytes: 100 * MIB,
+            },
+            30 * GIB,
+        );
+        assert_eq!(cap_warm, 8 * GIB);
+        assert!(validate_wal_sizing(cap_warm, None).is_ok());
+
+        // 3. Full 32 GiB disk at boot (0 avail, 0 existing) -> floors at MIN_WAL_CAP_BYTES
+        //    (256 MiB), NEVER 0 (which would silently disable WAL caps!).
+        let cap_full = auto_wal_cap_bytes_for_budget(
+            nano_budget::DiskBudget {
+                total_bytes: 32 * GIB,
+                available_bytes: 0,
+            },
+            0,
+        );
+        assert_eq!(cap_full, MIN_WAL_CAP_BYTES);
+        assert_eq!(cap_full, 256 * MIB);
+        assert!(validate_wal_sizing(cap_full, None).is_ok());
+
+        // 4. Small < 1 GiB dev/CI/Cloudflare volume (512 MiB total/avail, 0 existing) ->
+        //    25% = 128 MiB floored at MIN_WAL_CAP_BYTES (256 MiB) so validate_wal_sizing succeeds!
+        let cap_tiny = auto_wal_cap_bytes_for_budget(
+            nano_budget::DiskBudget {
+                total_bytes: 512 * MIB,
+                available_bytes: 512 * MIB,
+            },
+            0,
+        );
+        assert_eq!(cap_tiny, MIN_WAL_CAP_BYTES);
+        assert_eq!(cap_tiny, 256 * MIB);
+        assert!(validate_wal_sizing(
+            cap_tiny,
+            Some(FsDiskStats {
+                total_bytes: 512 * MIB,
+                available_bytes: 512 * MIB,
+            })
+        )
+        .is_ok());
     }
 }
