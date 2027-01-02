@@ -10122,7 +10122,22 @@ fn compile_eval_funccall_math_cast_sql(
             let arg = args
                 .first()
                 .ok_or_else(|| anyhow!("typeof() requires 1 argument"))?;
-            format!("typeof({})", eval_expr_to_duckdb_sql(arg, col_types)?)
+            // The nPL type names of Gear-1, not DuckDB's (`VARCHAR`). A field is text in Gear-1
+            // whatever its column type, and a missing one is "".
+            if matches!(arg, EvalExpr::Field(_)) {
+                "'String'".to_string()
+            } else {
+                let name = match infer_eval_output_type(arg, col_types) {
+                    DataType::Boolean => "Bool",
+                    DataType::List(_) | DataType::LargeList(_) => "List",
+                    dt if is_numeric_dtype(&dt) => "Number",
+                    _ => "String",
+                };
+                format!(
+                    "(CASE WHEN ({}) IS NULL THEN 'Null' ELSE '{name}' END)",
+                    eval_expr_to_duckdb_sql(arg, col_types)?
+                )
+            }
         }
         "sqrt" => {
             let arg = args
@@ -12173,7 +12188,7 @@ pub fn prune_cold_segments_for_plan<'a>(
 /// Extract the logical [`ObjectStore`] key from a [`ColdSegmentRef`], supporting both direct
 /// relative `object_key`s and canonical multi-cloud URIs (`s3://`, `gs://`, `gcs://`,
 /// `https://storage.googleapis.com/...`, `az://`, `azblob://`, `abfs[s]://`,
-/// `https://<account>.blob.core.windows.net/...`, `r2://`, `rustfs://`, `file://`).
+/// `https://<account>.blob.core.windows.net/...`, `r2://`, `rustfs://`, `oci://`, `file://`).
 pub fn resolve_cold_object_key(cref: &ColdSegmentRef) -> Result<String> {
     let raw_key = cref.object_key.trim();
     if !raw_key.is_empty() && !raw_key.contains("://") {
@@ -12202,7 +12217,7 @@ pub fn resolve_cold_object_key(cref: &ColdSegmentRef) -> Result<String> {
         }
         bail!("Azure cold URI {uri:?} has no blob key path");
     }
-    for scheme in ["s3://", "r2://", "rustfs://"] {
+    for scheme in ["s3://", "r2://", "rustfs://", "oci://"] {
         if let Some(rest) = uri
             .strip_prefix(scheme)
             .or_else(|| uri.strip_prefix(&scheme.to_ascii_uppercase()))
@@ -18203,6 +18218,13 @@ mod tests {
                 "host-rustfs",
                 600i64,
             ),
+            (
+                ColdTierProvider::Oci,
+                "oci://oci-siem/cold/oci_seg.parquet",
+                "cold/oci_seg.parquet",
+                "host-oci",
+                700i64,
+            ),
         ];
 
         let mut cold_refs = Vec::new();
@@ -18268,7 +18290,7 @@ mod tests {
         }
 
         let engine = QueryEngine::default();
-        // First query: cold miss -> fetches all 6 objects from ObjectStore and caches locally.
+        // First query: cold miss -> fetches all 7 objects from ObjectStore and caches locally.
         let (res1, _, cs1) = execute_federated_npl(
             &engine,
             "class_uid=1007 | stats count, sum(traffic.bytes) as total_bytes",
@@ -18279,11 +18301,11 @@ mod tests {
             &RbacScope::unrestricted(),
         )
         .unwrap();
-        assert_eq!(cs1.cold_segments_read, 6);
-        assert_eq!(cs1.cold_remote_fetches, 6);
+        assert_eq!(cs1.cold_segments_read, 7);
+        assert_eq!(cs1.cold_remote_fetches, 7);
         assert_eq!(cs1.cold_cache_hits, 0);
-        assert_eq!(res1.rows[0]["count"], json!(6));
-        assert_eq!(res1.rows[0]["total_bytes"], json!(2100.0));
+        assert_eq!(res1.rows[0]["count"], json!(7));
+        assert_eq!(res1.rows[0]["total_bytes"], json!(2800.0));
 
         // Second query: 100% local cache hits (0 remote fetches!).
         let (res2, _, cs2) = execute_federated_npl(
@@ -18296,10 +18318,10 @@ mod tests {
             &RbacScope::unrestricted(),
         )
         .unwrap();
-        assert_eq!(cs2.cold_segments_read, 6);
+        assert_eq!(cs2.cold_segments_read, 7);
         assert_eq!(cs2.cold_remote_fetches, 0);
-        assert_eq!(cs2.cold_cache_hits, 6);
-        assert_eq!(res2.rows.len(), 6);
+        assert_eq!(cs2.cold_cache_hits, 7);
+        assert_eq!(res2.rows.len(), 7);
     }
 
     #[test]

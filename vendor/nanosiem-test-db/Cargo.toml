@@ -1,0 +1,19 @@
+[package]
+name = "nanosiem-test-db"
+description = "Test-only: the one place DB-backed tests get their Postgres and ClickHouse URLs, pools and throwaway schemas (NAN-5967)"
+version = "2.7.10"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# DEV-DEPENDENCY ONLY. Every crate lists this under [dev-dependencies], never
+# [dependencies], so it is never linked into a release binary. The
+# no_localhost_test_db_urls guard in nanosiem-enterprise/tests checks that.
+
+[dependencies]
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "chrono", "json", "rust_decimal", "migrate", "macros"] }
+clickhouse = { version = "0.15", features = ["uuid", "time", "rustls-tls-aws-lc", "rustls-tls-webpki-roots"] }
+tokio = { version = "1.48", features = ["full", "rt", "net", "time"] }
+uuid = { version = "1.19", features = ["v4", "v7", "serde"] }
+# Strict URL parsing for the safety check and redaction.
+url = "2.5"

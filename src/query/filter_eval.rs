@@ -16,12 +16,14 @@ use crate::query::compat::{
     json_value_to_canonical_string, CompatAdapter, ValueTransform,
 };
 use crate::storage::dremel::{
-    is_reserved_stripe_column, normalize_array_path, ColumnDtype, COL_ID, COL_JSON_META,
-    PRIMITIVE_ELEM_LEAF, UNMAPPED_TAIL_COLUMN,
+    is_reserved_stripe_column, normalize_array_path, physical_array_key, ColumnDtype, COL_ID,
+    COL_JSON_META, PRIMITIVE_ELEM_LEAF, UNMAPPED_TAIL_COLUMN,
 };
 use crate::storage::filter::{
-    hash_trigram, is_legacy_trigram_indexed_path, StripeFilters, TRIGRAM_INDEX_VERSION_V2,
+    hash_trigram, is_legacy_trigram_indexed_path, is_v1_trigram_indexed_path, StripeFilters,
+    TRIGRAM_INDEX_VERSION_V1, TRIGRAM_INDEX_VERSION_V2,
 };
+use crate::storage::reader::SegmentReader;
 use crate::storage::writer::{
     decode_i64_ordered, ColumnChunkMeta, ColumnCodec, StripeDirectory,
 };
@@ -1305,6 +1307,9 @@ enum NotFusePlan {
     CompareField {
         field: String,
         plan: PruningPlan,
+        /// Used instead of `plan` when a candidate column may hold JSON text
+        /// ([`FuseRefute::RawTokensOnly`]). `AlwaysScan` when that is not provably safe.
+        json_text_plan: PruningPlan,
     },
     ArrayElemField {
         array_path: String,
@@ -1330,27 +1335,60 @@ enum ProvenTrueNode {
     Or(Vec<ProvenTrueNode>),
 }
 
+/// One candidate value inside an [`IdFilterPlan::MetadataUid`] predicate.
+#[derive(Debug, Clone)]
+struct MetadataUidEntry {
+    /// Parsed 16-byte UUID iff the value is a canonical 36-char hyphenated UUID (`8-4-4-4-12`).
+    uuid: Option<[u8; 16]>,
+    /// Sound raw-token + exact-value pruning plan for non-elided vendor `metadata.uid` strings
+    /// (`metadata.uid != _id`), which are ALWAYS indexed in `raw_token_filter`.
+    vendor_plan: PruningPlan,
+}
+
+/// Dedicated exact-UUID / `metadata.uid` pruning plan routed through segment/stripe `id_filter`
+/// (`BinaryFuse16` + `id_ranges`) rather than relying solely on `raw_token_filter` (`NAN-6526`).
+#[derive(Debug, Clone)]
+enum IdFilterPlan {
+    AlwaysScan,
+    /// Exact `_id` / `id` (`COL_ID`) equality or bounded `IN` set against canonical UUIDs.
+    PureId(Vec<[u8; 16]>),
+    /// Exact `metadata.uid` equality or bounded `IN` set (handles BOTH elided `uid_eq_id` rows
+    /// via `id_filter` AND non-equal vendor `metadata.uid` rows via `raw_token_filter`).
+    MetadataUid(Vec<MetadataUidEntry>),
+    And(Vec<IdFilterPlan>),
+    Or(Vec<IdFilterPlan>),
+}
+
 /// Top-level compiled filter combining fast evaluation + precomputed `BinaryFuse8` pruning plans
-/// (`pruning` = legacy-safe v0 plan; `pruning_v2` = v2 all-string & `Keyword` trigram plan) and
-/// sound tri-state proven-TRUE plans (`proven_true` / `proven_true_v2`) for `NOT(...)` fast paths.
+/// (`pruning` = legacy-safe v0 plan; `pruning_v1` = extended 19-path L2/cold plan;
+/// `pruning_v2` = v2 all-string & `Keyword` trigram plan), sound tri-state proven-TRUE plans
+/// (`proven_true` / `proven_true_v1` / `proven_true_v2`) for `NOT(...)` fast paths, and
+/// dedicated `id_filter_plan` routing for `_id` / `metadata.uid`.
 #[derive(Debug, Clone)]
 pub struct CompiledFilter {
     pub root: CompiledFilterNode,
-    /// Legacy-safe (`trigram_index_version < 2`) pruning plan restricting trigram checks strictly
+    /// Legacy-safe (`trigram_index_version == 0`) pruning plan restricting trigram checks strictly
     /// to the original 13 `LEGACY_TRIGRAM_HUNT_PATHS` (0% FN on pre-rc.17 segments!).
     pub pruning: PruningPlan,
-    /// Version-2 (`trigram_index_version >= 2`) pruning plan unlocking `AllTrigrams` across all
-    /// string leaves (e.g. `http_request.url.path=/admin*`, `user_agent`, `dst_endpoint.hostname`)
-    /// and bare `Keyword` substrings (`len >= 3`, e.g. `CurrentVersion`).
+    /// Version-1 (`trigram_index_version == 1`, L2/cold filter diet) pruning plan restricting
+    /// trigram checks to the 19 extended `TRIGRAM_HUNT_PATHS` + OCSF compat aliases (strict
+    /// superset of the 13 legacy paths; bare `Keyword` & non-hunt paths fall back cleanly to scan).
+    pub pruning_v1: PruningPlan,
+    /// Version-2 (`trigram_index_version >= 2`, hot L0/L1 segments) pruning plan unlocking
+    /// `AllTrigrams` across all string leaves (e.g. `http_request.url.path=/admin*`, `user_agent`,
+    /// `dst_endpoint.hostname`) and bare `Keyword` substrings (`len >= 3`, e.g. `CurrentVersion`).
     pub pruning_v2: PruningPlan,
     /// Schema-guarded positive `BinaryFuse8`/`BinaryFuse16` pruning plans (P1-21): verify via
     /// `StripeDirectory` that every field-targeted predicate resolves to a proven scalar string
     /// column before accepting a raw-token / exact-value / trigram rejection so nested JSON
     /// objects (e.g. `actor.process.file` serialized with key `"path"`) are NEVER falsely pruned.
     schema_pruning: NotFusePlan,
+    schema_pruning_v1: NotFusePlan,
     schema_pruning_v2: NotFusePlan,
     proven_true: ProvenTrueNode,
+    proven_true_v1: ProvenTrueNode,
     proven_true_v2: ProvenTrueNode,
+    id_filter_plan: IdFilterPlan,
     pub original: FilterExpr,
 }
 
@@ -1449,20 +1487,29 @@ impl CompiledFilter {
         let mut regex_budget = RegexBudget::default();
         let root = compile_node_memo(expr, &mut memo, &mut regex_budget)?;
         let pruning = build_pruning_plan_with_version(&root, 0);
+        let pruning_v1 = build_pruning_plan_with_version(&root, TRIGRAM_INDEX_VERSION_V1);
         let pruning_v2 = build_pruning_plan_with_version(&root, TRIGRAM_INDEX_VERSION_V2);
         let schema_pruning = build_schema_pruning_plan_with_version(&root, 0);
+        let schema_pruning_v1 =
+            build_schema_pruning_plan_with_version(&root, TRIGRAM_INDEX_VERSION_V1);
         let schema_pruning_v2 =
             build_schema_pruning_plan_with_version(&root, TRIGRAM_INDEX_VERSION_V2);
         let proven_true = build_proven_true_plan(&root, 0);
+        let proven_true_v1 = build_proven_true_plan(&root, TRIGRAM_INDEX_VERSION_V1);
         let proven_true_v2 = build_proven_true_plan(&root, TRIGRAM_INDEX_VERSION_V2);
+        let id_filter_plan = build_id_filter_plan(&root);
         Ok(Self {
             root,
             pruning,
+            pruning_v1,
             pruning_v2,
             schema_pruning,
+            schema_pruning_v1,
             schema_pruning_v2,
             proven_true,
+            proven_true_v1,
             proven_true_v2,
+            id_filter_plan,
             original: expr.clone(),
         })
     }
@@ -1553,13 +1600,15 @@ impl CompiledFilter {
     pub fn pruning_for_version(&self, trigram_index_version: u8) -> &PruningPlan {
         if trigram_index_version >= TRIGRAM_INDEX_VERSION_V2 {
             &self.pruning_v2
+        } else if trigram_index_version >= TRIGRAM_INDEX_VERSION_V1 {
+            &self.pruning_v1
         } else {
             &self.pruning
         }
     }
 
-    /// Version-aware stripe pruning against `BinaryFuse8` membership checks (`0%` FN on both
-    /// legacy `trigram_index_version == 0` and extended `trigram_index_version >= 2` segments).
+    /// Version-aware stripe pruning against `BinaryFuse8` membership checks (`0%` FN across
+    /// legacy `trigram_index_version == 0`, L2/cold `== 1`, and hot full-JSON `>= 2` segments).
     pub fn may_match_stripe_with_version<FT, FV, FG>(
         &self,
         trigram_index_version: u8,
@@ -1580,6 +1629,8 @@ impl CompiledFilter {
     fn schema_pruning_for_version(&self, trigram_index_version: u8) -> &NotFusePlan {
         if trigram_index_version >= TRIGRAM_INDEX_VERSION_V2 {
             &self.schema_pruning_v2
+        } else if trigram_index_version >= TRIGRAM_INDEX_VERSION_V1 {
+            &self.schema_pruning_v1
         } else {
             &self.schema_pruning
         }
@@ -1743,9 +1794,95 @@ impl CompiledFilter {
     fn proven_true_plan_for_version(&self, trigram_index_version: u8) -> &ProvenTrueNode {
         if trigram_index_version >= TRIGRAM_INDEX_VERSION_V2 {
             &self.proven_true_v2
+        } else if trigram_index_version >= TRIGRAM_INDEX_VERSION_V1 {
+            &self.proven_true_v1
         } else {
             &self.proven_true
         }
+    }
+
+    /// Returns `true` iff this filter has a non-trivial `_id` / `metadata.uid` `id_filter` plan.
+    #[inline]
+    pub fn has_id_filter_plan(&self) -> bool {
+        !matches!(self.id_filter_plan, IdFilterPlan::AlwaysScan)
+    }
+
+    /// Zero-I/O segment-level `_id` / `metadata.uid` pruning via `SegmentReader::may_contain_id`
+    /// (`0%` FN: prunes `metadata.uid` at segment level ONLY when every stripe is proven
+    /// `ExclusiveEqId` via `ALL_UID_EQ_ID_MARK` or absence of vendor `metadata.uid`).
+    #[inline]
+    pub fn may_match_segment_id_filter_zero_io(&self, seg: &SegmentReader) -> bool {
+        self.id_filter_plan.may_match_segment_zero_io(seg)
+    }
+
+    /// Zero-I/O check whether reading `seg_raw_filter` can prune `MixedOrLegacyString`
+    /// `metadata.uid` predicates on `seg` (returns `false` when `id_filter` already matched
+    /// so we never waste an I/O read on a segment that must scan anyway).
+    #[inline]
+    pub fn can_prune_segment_id_filter_with_raw(&self, seg: &SegmentReader) -> bool {
+        self.id_filter_plan.can_prune_segment_with_raw(seg)
+    }
+
+    /// Combined segment-level `id_filter` + `seg_raw_filter` pruning for `metadata.uid` on
+    /// segments with mixed/legacy `metadata.uid` columns (`0%` FN across both `uid_eq_id` and
+    /// non-equal vendor `metadata.uid` values).
+    #[inline]
+    pub fn may_match_segment_id_filter_with_raw<FT, FV>(
+        &self,
+        seg: &SegmentReader,
+        has_token: FT,
+        has_exact_value: FV,
+    ) -> bool
+    where
+        FT: Fn(&str) -> bool,
+        FV: Fn(&str) -> bool,
+    {
+        self.id_filter_plan
+            .may_match_segment_with_raw(seg, &has_token, &has_exact_value)
+    }
+
+    /// Zero-I/O per-stripe `_id` / `metadata.uid` pruning via `SegmentReader::may_contain_id_in_stripe`
+    /// (`0%` FN: prunes `metadata.uid` in 0 I/O when `s_dir` is `ExclusiveEqId`).
+    #[inline]
+    pub fn may_match_stripe_id_filter_zero_io(
+        &self,
+        seg: &SegmentReader,
+        s_dir: &StripeDirectory,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        self.id_filter_plan
+            .may_match_stripe_zero_io(seg, s_dir, segment_may_have_spilled_root)
+    }
+
+    /// Zero-I/O gate: returns `true` iff fetching `StripeFilters` for `s_dir` can soundly prune
+    /// a `MixedOrLegacyString` `metadata.uid` predicate (when `id_filter` did not hit).
+    #[inline]
+    pub fn can_prune_stripe_id_filter_with_filters(
+        &self,
+        seg: &SegmentReader,
+        s_dir: &StripeDirectory,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        self.id_filter_plan
+            .can_prune_stripe_with_filters(seg, s_dir, segment_may_have_spilled_root)
+    }
+
+    /// Combined per-stripe `id_filter` + `StripeFilters` pruning for `metadata.uid` (`0%` FN on
+    /// both elided `uid_eq_id` rows and non-equal vendor `metadata.uid` rows).
+    #[inline]
+    pub fn may_match_stripe_id_filter_with_filters(
+        &self,
+        seg: &SegmentReader,
+        s_dir: &StripeDirectory,
+        filters: &StripeFilters,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        self.id_filter_plan.may_match_stripe_with_filters(
+            seg,
+            s_dir,
+            filters,
+            segment_may_have_spilled_root,
+        )
     }
 
     /// Returns `true` iff this filter has a sound `Not(...)` `BinaryFuse8` proven-TRUE plan that
@@ -2314,6 +2451,21 @@ fn is_legacy_trigram_indexed(clean_field: &str) -> bool {
     is_legacy_trigram_indexed_path(clean_field) || CompatAdapter::is_trigram_indexed(clean_field)
 }
 
+fn is_v1_trigram_indexed(clean_field: &str) -> bool {
+    is_v1_trigram_indexed_path(clean_field) || is_legacy_trigram_indexed(clean_field)
+}
+
+#[inline]
+fn field_trigram_indexed_for_version(clean_field: &str, trigram_index_version: u8) -> bool {
+    if trigram_index_version >= TRIGRAM_INDEX_VERSION_V2 {
+        true
+    } else if trigram_index_version >= TRIGRAM_INDEX_VERSION_V1 {
+        is_v1_trigram_indexed(clean_field)
+    } else {
+        is_legacy_trigram_indexed(clean_field)
+    }
+}
+
 fn build_pruning_plan_with_version(
     node: &CompiledFilterNode,
     trigram_index_version: u8,
@@ -2392,11 +2544,7 @@ fn build_pruning_plan_with_version(
             if is_non_string_or_transformed_field(&clean_field) {
                 return PruningPlan::AlwaysScan;
             }
-            let trigram_ok = if v2 {
-                true
-            } else {
-                is_legacy_trigram_indexed(&clean_field)
-            };
+            let trigram_ok = field_trigram_indexed_for_version(&clean_field, trigram_index_version);
             build_op_pruning_plan(op, trigram_ok)
         }
         CompiledFilterNode::ArrayElemMatch {
@@ -2651,6 +2799,11 @@ fn array_elem_field_safe_for_fuse_refute(
     sub: &str,
 ) -> bool {
     let norm_arr = normalize_array_path(array_path);
+    let norm_arr = if s_dir.arrays.contains_key(norm_arr) {
+        norm_arr
+    } else {
+        physical_array_key(norm_arr, s_dir.arrays.keys()).unwrap_or(norm_arr)
+    };
     if norm_arr == "unmapped"
         || norm_arr.starts_with("unmapped.")
         || sub.starts_with("unmapped.")
@@ -2719,59 +2872,111 @@ fn array_elem_field_safe_for_fuse_refute(
     }
 }
 
-/// Verify against `s_dir` (and segment-wide `segment_may_have_spilled_root`) that EVERY physical
-/// candidate of `field` is a plain non-polymorphic `ColumnDtype::String` scalar (or provably
-/// absent with no child columns, arrays, spilled `unmapped_tail`, or `_json_meta`), guaranteeing
-/// 0% false-positive `BinaryFuse8`/`BinaryFuse16` refutation.
+/// Which `BinaryFuse8`/`BinaryFuse16` checks may reject a field compare in one stripe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FuseRefute {
+    /// Nothing may be concluded from a filter miss: scan.
+    Never,
+    /// A candidate is a shredded `unmapped.*` / `ext.*` string column or may be in
+    /// `unmapped_tail`. It can hold JSON text (`["system:masters"]`) whose elements are compared
+    /// one by one, so the whole value and its trigrams prove nothing, but every token of a
+    /// matching element is a token of the text.
+    RawTokensOnly,
+    /// Every candidate is a plain string column or absent: all checks are sound.
+    Full,
+}
+
+impl FuseRefute {
+    /// The plan that may be used for a field with this verdict (`None` = must scan).
+    fn select<'a>(
+        self,
+        plan: &'a PruningPlan,
+        json_text_plan: &'a PruningPlan,
+    ) -> Option<&'a PruningPlan> {
+        let chosen = match self {
+            Self::Never => return None,
+            Self::RawTokensOnly => json_text_plan,
+            Self::Full => plan,
+        };
+        (!matches!(chosen, PruningPlan::AlwaysScan)).then_some(chosen)
+    }
+}
+
+/// `true` when every fuse check is sound for `field` in this stripe.
+#[cfg(test)]
 fn compare_field_safe_for_fuse_refute(
     s_dir: &StripeDirectory,
     field: &str,
     segment_may_have_spilled_root: bool,
 ) -> bool {
+    compare_field_fuse_refute(s_dir, field, segment_may_have_spilled_root) == FuseRefute::Full
+}
+
+/// Verify against `s_dir` (and segment-wide `segment_may_have_spilled_root`) that EVERY physical
+/// candidate of `field` is a plain non-polymorphic `ColumnDtype::String` scalar (or provably
+/// absent with no child columns, arrays, spilled `unmapped_tail`, or `_json_meta`), guaranteeing
+/// 0% false-positive `BinaryFuse8`/`BinaryFuse16` refutation.
+fn compare_field_fuse_refute(
+    s_dir: &StripeDirectory,
+    field: &str,
+    segment_may_have_spilled_root: bool,
+) -> FuseRefute {
     if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
-        return array_elem_field_safe_for_fuse_refute(s_dir, arr_path, sub_path);
+        return if array_elem_field_safe_for_fuse_refute(s_dir, arr_path, sub_path) {
+            FuseRefute::Full
+        } else {
+            FuseRefute::Never
+        };
     }
     if is_non_string_or_transformed_field(field) {
-        return false;
+        return FuseRefute::Never;
     }
     if field == "metadata.uid"
         && !s_dir.columns.contains_key("metadata.uid")
         && s_dir.columns.contains_key(COL_ID)
     {
-        return false;
+        return FuseRefute::Never;
     }
     if matches!(field, "source_type" | "_source_type") {
-        return s_dir
+        return if s_dir
             .columns
             .get("_source_type")
-            .is_none_or(|m| m.dtype == ColumnDtype::String && !m.is_polymorphic);
+            .is_none_or(|m| m.dtype == ColumnDtype::String && !m.is_polymorphic)
+        {
+            FuseRefute::Full
+        } else {
+            FuseRefute::Never
+        };
     }
     let (candidates, any_needs_unmapped_tail, any_transformed) = collect_compat_candidates(field);
     if any_transformed || candidates.is_empty() {
-        return false;
+        return FuseRefute::Never;
     }
     let has_unmapped_tail = stripe_col_present_and_non_all_null(s_dir, UNMAPPED_TAIL_COLUMN);
     let has_json_meta = stripe_col_present_and_non_all_null(s_dir, COL_JSON_META);
-    if any_needs_unmapped_tail && has_unmapped_tail {
-        return false;
-    }
+    // A value in `unmapped_tail` is indexed by its tokens like every other string leaf (the
+    // filters are built from the whole event), but not under a name the schema can vouch for.
+    let mut verdict = if any_needs_unmapped_tail && has_unmapped_tail {
+        FuseRefute::RawTokensOnly
+    } else {
+        FuseRefute::Full
+    };
     for p in &candidates {
         let root_key = p.split('.').next().unwrap_or(p.as_str());
         // Shredded `unmapped` / `unmapped.*` / `ext` / `ext.*` columns can hold JSON-encoded
         // primitive arrays (e.g. `unmapped.user_groups = "[\"system:masters\"]"`) whose elements
-        // are expanded during evaluation even when `unmapped_tail` is absent; never allow
-        // BinaryFuse refutation or NOT proven-true short-circuits on these paths!
-        if p == "unmapped"
-            || p.starts_with("unmapped.")
-            || p == "ext"
-            || p.starts_with("ext.")
-        {
-            return false;
+        // are expanded during evaluation even when `unmapped_tail` is absent, so only the raw
+        // tokens of such a column may refute (never its exact value or trigrams).
+        if p == "unmapped" || p == "ext" {
+            return FuseRefute::Never;
+        }
+        if p.starts_with("unmapped.") || p.starts_with("ext.") {
+            verdict = FuseRefute::RawTokensOnly;
         }
         if (is_reserved_stripe_column(p) || is_reserved_stripe_column(root_key))
             && has_unmapped_tail
         {
-            return false;
+            return FuseRefute::Never;
         }
         let p_dot = format!("{p}.");
         let p_bracket = format!("{p}[");
@@ -2780,10 +2985,10 @@ fn compare_field_safe_for_fuse_refute(
             || btree_has_prefix(&s_dir.arrays, &p_dot)
             || btree_has_prefix(&s_dir.arrays, &p_bracket)
         {
-            return false;
+            return FuseRefute::Never;
         }
         if find_json_string_parent_col(p, |prefix| s_dir.columns.contains_key(prefix)).is_some() {
-            return false;
+            return FuseRefute::Never;
         }
         let mut matched_array_leaf = false;
         for arr_key in s_dir.arrays.keys() {
@@ -2793,17 +2998,17 @@ fn compare_field_safe_for_fuse_refute(
             {
                 matched_array_leaf = true;
                 if !array_elem_field_safe_for_fuse_refute(s_dir, arr_key, sub) {
-                    return false;
+                    return FuseRefute::Never;
                 }
             }
         }
         match s_dir.columns.get(p.as_str()) {
             Some(meta) => {
                 if meta.dtype != ColumnDtype::String || meta.is_polymorphic {
-                    return false;
+                    return FuseRefute::Never;
                 }
                 if has_json_meta && meta.null_count != Some(0) {
-                    return false;
+                    return FuseRefute::Never;
                 }
             }
             None => {
@@ -2813,12 +3018,12 @@ fn compare_field_safe_for_fuse_refute(
                         || is_reserved_stripe_column(p)
                         || is_reserved_stripe_column(root_key));
                 if !matched_array_leaf && (may_be_in_tail || has_json_meta) {
-                    return false;
+                    return FuseRefute::Never;
                 }
             }
         }
     }
-    true
+    verdict
 }
 
 impl NotFusePlan {
@@ -2841,14 +3046,13 @@ impl NotFusePlan {
         match self {
             Self::AlwaysScan => false,
             Self::Keyword(p) => !matches!(p, PruningPlan::AlwaysScan),
-            Self::CompareField { field, plan } => {
-                !matches!(plan, PruningPlan::AlwaysScan)
-                    && compare_field_safe_for_fuse_refute(
-                        s_dir,
-                        field,
-                        segment_may_have_spilled_root,
-                    )
-            }
+            Self::CompareField {
+                field,
+                plan,
+                json_text_plan,
+            } => compare_field_fuse_refute(s_dir, field, segment_may_have_spilled_root)
+                .select(plan, json_text_plan)
+                .is_some(),
             Self::ArrayElemField {
                 array_path,
                 sub,
@@ -2882,11 +3086,17 @@ impl NotFusePlan {
                 &|val| filters.may_contain_value(val),
                 &|tri| filters.trigram_filter.contains_hash(hash_trigram(*tri)),
             ),
-            Self::CompareField { field, plan } => {
-                if !compare_field_safe_for_fuse_refute(s_dir, field, segment_may_have_spilled_root)
-                {
+            Self::CompareField {
+                field,
+                plan,
+                json_text_plan,
+            } => {
+                let Some(plan) =
+                    compare_field_fuse_refute(s_dir, field, segment_may_have_spilled_root)
+                        .select(plan, json_text_plan)
+                else {
                     return true;
-                }
+                };
                 plan.may_match_full(
                     &|tok| filters.may_contain_token(tok),
                     &|val| filters.may_contain_value(val),
@@ -2930,16 +3140,15 @@ impl NotFusePlan {
         match self {
             Self::AlwaysScan => false,
             Self::Keyword(p) => p.can_prune_with_raw_tokens_only(),
-            Self::CompareField { field, plan } => {
-                plan.can_prune_with_raw_tokens_only()
-                    && stripes.iter().all(|s_dir| {
-                        compare_field_safe_for_fuse_refute(
-                            s_dir,
-                            field,
-                            segment_may_have_spilled_root,
-                        )
-                    })
-            }
+            Self::CompareField {
+                field,
+                plan,
+                json_text_plan,
+            } => stripes.iter().all(|s_dir| {
+                compare_field_fuse_refute(s_dir, field, segment_may_have_spilled_root)
+                    .select(plan, json_text_plan)
+                    .is_some_and(PruningPlan::can_prune_with_raw_tokens_only)
+            }),
             Self::ArrayElemField {
                 array_path,
                 sub,
@@ -2979,14 +3188,15 @@ impl NotFusePlan {
         match self {
             Self::AlwaysScan => true,
             Self::Keyword(p) => p.may_match_full(has_token, has_exact_value, &|_| true),
-            Self::CompareField { field, plan } => {
-                if !stripes.iter().all(|s_dir| {
-                    compare_field_safe_for_fuse_refute(s_dir, field, segment_may_have_spilled_root)
-                }) {
-                    return true;
-                }
-                plan.may_match_full(has_token, has_exact_value, &|_| true)
-            }
+            Self::CompareField {
+                field,
+                plan,
+                json_text_plan,
+            } => stripes.iter().any(|s_dir| {
+                compare_field_fuse_refute(s_dir, field, segment_may_have_spilled_root)
+                    .select(plan, json_text_plan)
+                    .is_none_or(|p| p.may_match_full(has_token, has_exact_value, &|_| true))
+            }),
             Self::ArrayElemField {
                 array_path,
                 sub,
@@ -3080,11 +3290,7 @@ fn build_schema_pruning_plan_with_version(
             if is_non_string_or_transformed_field(&clean_field) {
                 return NotFusePlan::AlwaysScan;
             }
-            let trigram_ok = if v2 {
-                true
-            } else {
-                is_legacy_trigram_indexed(&clean_field)
-            };
+            let trigram_ok = field_trigram_indexed_for_version(&clean_field, trigram_index_version);
             let plan = build_op_pruning_plan(op, trigram_ok);
             if matches!(plan, PruningPlan::AlwaysScan) {
                 NotFusePlan::AlwaysScan
@@ -3092,6 +3298,12 @@ fn build_schema_pruning_plan_with_version(
                 NotFusePlan::CompareField {
                     field: field.clone(),
                     plan,
+                    // Object keys are not indexed, so only a compare with a whole value is safe
+                    // (a substring could match the keys of a container).
+                    json_text_plan: match op {
+                        CompiledOp::Eq(_) | CompiledOp::InSet(_) => build_json_text_token_plan(op),
+                        _ => PruningPlan::AlwaysScan,
+                    },
                 }
             }
         }
@@ -3191,11 +3403,7 @@ fn build_pruning_plan_for_not_proven_true(
                 }
                 _ => {}
             }
-            let trigram_ok = if v2 {
-                true
-            } else {
-                is_legacy_trigram_indexed(&clean_field)
-            };
+            let trigram_ok = field_trigram_indexed_for_version(&clean_field, trigram_index_version);
             let plan = build_op_pruning_plan(op, trigram_ok);
             if matches!(plan, PruningPlan::AlwaysScan) {
                 NotFusePlan::AlwaysScan
@@ -3203,6 +3411,8 @@ fn build_pruning_plan_for_not_proven_true(
                 NotFusePlan::CompareField {
                     field: field.clone(),
                     plan,
+                    // A NOT is never proven true from a column that may hold JSON text.
+                    json_text_plan: PruningPlan::AlwaysScan,
                 }
             }
         }
@@ -4302,6 +4512,7 @@ fn is_non_string_or_transformed_field_inner(field: &str, check_bare_unmapped: bo
                 | "_source_type_id"
                 | "_id"
                 | "id"
+                | "metadata.uid"
                 | "ocsf_version"
                 | "_ocsf_version"
                 | "event_time_ms"
@@ -4435,7 +4646,7 @@ fn could_be_uuid_substring(s: &str) -> bool {
     }
     if !b
         .iter()
-        .all(|&c| matches!(c, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+        .all(|&c| matches!(c, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' | b'-'))
     {
         return false;
     }
@@ -4452,6 +4663,465 @@ fn could_be_uuid_substring(s: &str) -> bool {
         }
     }
     false
+}
+
+/// Crate-visible alias of [`could_be_uuid_substring`] for Gear-1 parent-struct trigram guards.
+#[inline]
+pub(crate) fn could_be_uuid_substring_str(s: &str) -> bool {
+    could_be_uuid_substring(s)
+}
+
+/// Parse a canonical 36-char hyphenated UUID (`8-4-4-4-12` ASCII hex, case-insensitive) into 16
+/// raw bytes. Rejects non-hyphenated / braced / URN formats so `IdFilterPlan` matches the exact
+/// canonical `format_uuid_canonical` representation of `COL_ID` and elided `metadata.uid`.
+fn parse_canonical_hyphenated_uuid_16(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    uuid::Uuid::parse_str(s).ok().map(|u| *u.as_bytes())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataUidStripeMode {
+    /// Every present `metadata.uid` equals `format_uuid_canonical(_id)` (or column is absent
+    /// with only `_id` present) and no spill/`_json_meta`/nested children exist: prunable in 0 I/O
+    /// via `id_filter` alone!
+    ExclusiveEqId,
+    /// Plain non-polymorphic `String` `metadata.uid` column that may hold BOTH elided `uid_eq_id`
+    /// rows AND non-equal vendor `metadata.uid` strings (always indexed in `raw_token_filter`).
+    MixedOrLegacyString,
+    /// Spilled root, `_json_meta`, polymorphic/non-String, or nested object/array: cannot prune.
+    Unsafe,
+}
+
+fn stripe_has_valid_fixed16_id(s_dir: &StripeDirectory) -> bool {
+    s_dir
+        .columns
+        .get(COL_ID)
+        .is_some_and(|m| m.dtype == ColumnDtype::Fixed16 && !m.is_polymorphic)
+}
+
+fn stripe_metadata_uid_mode(
+    s_dir: &StripeDirectory,
+    segment_may_have_spilled_root: bool,
+) -> MetadataUidStripeMode {
+    if !stripe_has_valid_fixed16_id(s_dir) {
+        return MetadataUidStripeMode::Unsafe;
+    }
+    let has_unmapped_tail = stripe_col_present_and_non_all_null(s_dir, UNMAPPED_TAIL_COLUMN);
+    let has_json_meta = stripe_col_present_and_non_all_null(s_dir, COL_JSON_META);
+    if has_json_meta {
+        return MetadataUidStripeMode::Unsafe;
+    }
+    if btree_has_prefix(&s_dir.columns, "metadata.uid.")
+        || s_dir.arrays.contains_key("metadata.uid")
+        || btree_has_prefix(&s_dir.arrays, "metadata.uid.")
+        || btree_has_prefix(&s_dir.arrays, "metadata.uid[")
+        || find_json_string_parent_col("metadata.uid", |prefix| s_dir.columns.contains_key(prefix))
+            .is_some()
+    {
+        return MetadataUidStripeMode::Unsafe;
+    }
+    match s_dir.columns.get("metadata.uid") {
+        None => {
+            let may_be_in_tail = has_unmapped_tail
+                && (segment_may_have_spilled_root || stripe_near_promoted_cap(s_dir));
+            if may_be_in_tail {
+                MetadataUidStripeMode::Unsafe
+            } else {
+                MetadataUidStripeMode::ExclusiveEqId
+            }
+        }
+        Some(meta) => {
+            if meta.dtype != ColumnDtype::String || meta.is_polymorphic {
+                return MetadataUidStripeMode::Unsafe;
+            }
+            let may_be_in_tail = has_unmapped_tail
+                && meta.null_count != Some(0)
+                && (segment_may_have_spilled_root || stripe_near_promoted_cap(s_dir));
+            if may_be_in_tail {
+                return MetadataUidStripeMode::Unsafe;
+            }
+            if s_dir.all_metadata_uid_eq_id() {
+                MetadataUidStripeMode::ExclusiveEqId
+            } else {
+                MetadataUidStripeMode::MixedOrLegacyString
+            }
+        }
+    }
+}
+
+fn build_id_filter_plan(node: &CompiledFilterNode) -> IdFilterPlan {
+    match node {
+        CompiledFilterNode::True
+        | CompiledFilterNode::Not(_)
+        | CompiledFilterNode::Keyword { .. }
+        | CompiledFilterNode::ArrayElemMatch { .. } => IdFilterPlan::AlwaysScan,
+        CompiledFilterNode::Compare { field, op } => {
+            let clean = field.replace("[]", "");
+            if matches!(clean.as_str(), "_id" | "id") {
+                match op {
+                    CompiledOp::Eq(val) => {
+                        if val.is_empty() || !val.is_ascii() {
+                            return IdFilterPlan::AlwaysScan;
+                        }
+                        let uuids = parse_canonical_hyphenated_uuid_16(val).into_iter().collect();
+                        IdFilterPlan::PureId(uuids)
+                    }
+                    CompiledOp::InSet(set) => {
+                        if set.is_empty()
+                            || set.len() > MAX_PRUNABLE_IN_SET_LEN
+                            || set.pruning_values.len() != set.len()
+                            || set
+                                .pruning_values
+                                .iter()
+                                .any(|v| v.is_empty() || !v.is_ascii())
+                        {
+                            return IdFilterPlan::AlwaysScan;
+                        }
+                        let mut uuids: Vec<[u8; 16]> = set
+                            .pruning_values
+                            .iter()
+                            .filter_map(|v| parse_canonical_hyphenated_uuid_16(v))
+                            .collect();
+                        uuids.sort_unstable();
+                        uuids.dedup();
+                        IdFilterPlan::PureId(uuids)
+                    }
+                    _ => IdFilterPlan::AlwaysScan,
+                }
+            } else if clean == "metadata.uid" {
+                match op {
+                    CompiledOp::Eq(val) => {
+                        if val.is_empty() || !val.is_ascii() {
+                            return IdFilterPlan::AlwaysScan;
+                        }
+                        IdFilterPlan::MetadataUid(vec![MetadataUidEntry {
+                            uuid: parse_canonical_hyphenated_uuid_16(val),
+                            vendor_plan: build_eq_value_pruning_plan(val, false),
+                        }])
+                    }
+                    CompiledOp::InSet(set) => {
+                        if set.is_empty()
+                            || set.len() > MAX_PRUNABLE_IN_SET_LEN
+                            || set.pruning_values.len() != set.len()
+                            || set
+                                .pruning_values
+                                .iter()
+                                .any(|v| v.is_empty() || !v.is_ascii())
+                        {
+                            return IdFilterPlan::AlwaysScan;
+                        }
+                        let entries = set
+                            .pruning_values
+                            .iter()
+                            .map(|v| MetadataUidEntry {
+                                uuid: parse_canonical_hyphenated_uuid_16(v),
+                                vendor_plan: build_eq_value_pruning_plan(v, false),
+                            })
+                            .collect();
+                        IdFilterPlan::MetadataUid(entries)
+                    }
+                    _ => IdFilterPlan::AlwaysScan,
+                }
+            } else {
+                IdFilterPlan::AlwaysScan
+            }
+        }
+        CompiledFilterNode::And(children) => {
+            let plans: Vec<IdFilterPlan> = children
+                .iter()
+                .map(build_id_filter_plan)
+                .filter(|p| !matches!(p, IdFilterPlan::AlwaysScan))
+                .collect();
+            if plans.is_empty() {
+                IdFilterPlan::AlwaysScan
+            } else if plans.len() == 1 {
+                plans.into_iter().next().unwrap()
+            } else {
+                IdFilterPlan::And(plans)
+            }
+        }
+        CompiledFilterNode::Or(children) => {
+            if children.is_empty() || children.len() > MAX_PRUNABLE_IN_SET_LEN {
+                return IdFilterPlan::AlwaysScan;
+            }
+            let plans: Vec<IdFilterPlan> = children.iter().map(build_id_filter_plan).collect();
+            if plans.iter().any(|p| matches!(p, IdFilterPlan::AlwaysScan)) {
+                IdFilterPlan::AlwaysScan
+            } else {
+                IdFilterPlan::Or(plans)
+            }
+        }
+    }
+}
+
+impl IdFilterPlan {
+    fn may_match_segment_zero_io(&self, seg: &SegmentReader) -> bool {
+        let stripes = &seg.footer().stripes;
+        if stripes.is_empty() {
+            return true;
+        }
+        match self {
+            Self::AlwaysScan => true,
+            Self::PureId(uuids) => {
+                if !stripes.iter().all(stripe_has_valid_fixed16_id) {
+                    return true;
+                }
+                uuids.iter().any(|u| seg.may_contain_id(u))
+            }
+            Self::MetadataUid(entries) => {
+                let seg_may_spill = seg.may_have_spilled_root_columns();
+                if !stripes.iter().all(|s| {
+                    stripe_metadata_uid_mode(s, seg_may_spill)
+                        == MetadataUidStripeMode::ExclusiveEqId
+                }) {
+                    return true;
+                }
+                entries
+                    .iter()
+                    .any(|e| e.uuid.is_some_and(|u| seg.may_contain_id(&u)))
+            }
+            Self::And(cs) => cs.iter().all(|c| c.may_match_segment_zero_io(seg)),
+            Self::Or(cs) => cs.is_empty() || cs.iter().any(|c| c.may_match_segment_zero_io(seg)),
+        }
+    }
+
+    fn can_prune_segment_with_raw(&self, seg: &SegmentReader) -> bool {
+        let stripes = &seg.footer().stripes;
+        if stripes.is_empty() {
+            return false;
+        }
+        match self {
+            Self::AlwaysScan | Self::PureId(_) => false,
+            Self::MetadataUid(entries) => {
+                let seg_may_spill = seg.may_have_spilled_root_columns();
+                let mut saw_mixed = false;
+                for s in stripes {
+                    match stripe_metadata_uid_mode(s, seg_may_spill) {
+                        MetadataUidStripeMode::ExclusiveEqId => {}
+                        MetadataUidStripeMode::MixedOrLegacyString => saw_mixed = true,
+                        MetadataUidStripeMode::Unsafe => return false,
+                    }
+                }
+                if !saw_mixed {
+                    return false;
+                }
+                // If `id_filter` already matched any target UUID in this segment, we MUST scan
+                // regardless of `seg_raw_filter` (avoid wasted range GET!).
+                if entries
+                    .iter()
+                    .any(|e| e.uuid.is_some_and(|u| seg.may_contain_id(&u)))
+                {
+                    return false;
+                }
+                entries
+                    .iter()
+                    .all(|e| e.vendor_plan.can_prune_with_raw_tokens_only())
+            }
+            Self::And(cs) => cs.iter().any(|c| c.can_prune_segment_with_raw(seg)),
+            Self::Or(cs) => {
+                !cs.is_empty()
+                    && cs.iter().all(|c| {
+                        c.can_prune_segment_with_raw(seg) || !c.may_match_segment_zero_io(seg)
+                    })
+                    && cs.iter().any(|c| c.can_prune_segment_with_raw(seg))
+            }
+        }
+    }
+
+    fn may_match_segment_with_raw<FT, FV>(
+        &self,
+        seg: &SegmentReader,
+        has_token: &FT,
+        has_exact_value: &FV,
+    ) -> bool
+    where
+        FT: Fn(&str) -> bool,
+        FV: Fn(&str) -> bool,
+    {
+        let stripes = &seg.footer().stripes;
+        if stripes.is_empty() {
+            return true;
+        }
+        match self {
+            Self::AlwaysScan => true,
+            Self::PureId(_) => self.may_match_segment_zero_io(seg),
+            Self::MetadataUid(entries) => {
+                let seg_may_spill = seg.may_have_spilled_root_columns();
+                let mut saw_mixed = false;
+                for s in stripes {
+                    match stripe_metadata_uid_mode(s, seg_may_spill) {
+                        MetadataUidStripeMode::ExclusiveEqId => {}
+                        MetadataUidStripeMode::MixedOrLegacyString => saw_mixed = true,
+                        MetadataUidStripeMode::Unsafe => return true,
+                    }
+                }
+                if entries
+                    .iter()
+                    .any(|e| e.uuid.is_some_and(|u| seg.may_contain_id(&u)))
+                {
+                    return true;
+                }
+                if !saw_mixed {
+                    return false;
+                }
+                entries
+                    .iter()
+                    .any(|e| e.vendor_plan.may_match_full(has_token, has_exact_value, &|_| true))
+            }
+            Self::And(cs) => cs
+                .iter()
+                .all(|c| c.may_match_segment_with_raw(seg, has_token, has_exact_value)),
+            Self::Or(cs) => {
+                cs.is_empty()
+                    || cs
+                        .iter()
+                        .any(|c| c.may_match_segment_with_raw(seg, has_token, has_exact_value))
+            }
+        }
+    }
+
+    fn may_match_stripe_zero_io(
+        &self,
+        seg: &SegmentReader,
+        s_dir: &StripeDirectory,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        match self {
+            Self::AlwaysScan => true,
+            Self::PureId(uuids) => {
+                if !stripe_has_valid_fixed16_id(s_dir) {
+                    return true;
+                }
+                uuids
+                    .iter()
+                    .any(|u| seg.may_contain_id_in_stripe(s_dir.stripe_idx, u))
+            }
+            Self::MetadataUid(entries) => {
+                if stripe_metadata_uid_mode(s_dir, segment_may_have_spilled_root)
+                    != MetadataUidStripeMode::ExclusiveEqId
+                {
+                    return true;
+                }
+                entries.iter().any(|e| {
+                    e.uuid
+                        .is_some_and(|u| seg.may_contain_id_in_stripe(s_dir.stripe_idx, &u))
+                })
+            }
+            Self::And(cs) => cs.iter().all(|c| {
+                c.may_match_stripe_zero_io(seg, s_dir, segment_may_have_spilled_root)
+            }),
+            Self::Or(cs) => {
+                cs.is_empty()
+                    || cs.iter().any(|c| {
+                        c.may_match_stripe_zero_io(seg, s_dir, segment_may_have_spilled_root)
+                    })
+            }
+        }
+    }
+
+    fn can_prune_stripe_with_filters(
+        &self,
+        seg: &SegmentReader,
+        s_dir: &StripeDirectory,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        match self {
+            Self::AlwaysScan | Self::PureId(_) => false,
+            Self::MetadataUid(entries) => {
+                if stripe_metadata_uid_mode(s_dir, segment_may_have_spilled_root)
+                    != MetadataUidStripeMode::MixedOrLegacyString
+                {
+                    return false;
+                }
+                // If `id_filter` hit on this stripe, the stripe must scan regardless of `StripeFilters`.
+                if entries.iter().any(|e| {
+                    e.uuid
+                        .is_some_and(|u| seg.may_contain_id_in_stripe(s_dir.stripe_idx, &u))
+                }) {
+                    return false;
+                }
+                entries
+                    .iter()
+                    .all(|e| !matches!(e.vendor_plan, PruningPlan::AlwaysScan))
+            }
+            Self::And(cs) => cs.iter().any(|c| {
+                c.can_prune_stripe_with_filters(seg, s_dir, segment_may_have_spilled_root)
+            }),
+            Self::Or(cs) => {
+                !cs.is_empty()
+                    && cs.iter().all(|c| {
+                        c.can_prune_stripe_with_filters(seg, s_dir, segment_may_have_spilled_root)
+                            || !c.may_match_stripe_zero_io(seg, s_dir, segment_may_have_spilled_root)
+                    })
+                    && cs.iter().any(|c| {
+                        c.can_prune_stripe_with_filters(seg, s_dir, segment_may_have_spilled_root)
+                    })
+            }
+        }
+    }
+
+    fn may_match_stripe_with_filters(
+        &self,
+        seg: &SegmentReader,
+        s_dir: &StripeDirectory,
+        filters: &StripeFilters,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        match self {
+            Self::AlwaysScan => true,
+            Self::PureId(_) => {
+                self.may_match_stripe_zero_io(seg, s_dir, segment_may_have_spilled_root)
+            }
+            Self::MetadataUid(entries) => {
+                match stripe_metadata_uid_mode(s_dir, segment_may_have_spilled_root) {
+                    MetadataUidStripeMode::Unsafe => true,
+                    MetadataUidStripeMode::ExclusiveEqId => entries.iter().any(|e| {
+                        e.uuid
+                            .is_some_and(|u| seg.may_contain_id_in_stripe(s_dir.stripe_idx, &u))
+                    }),
+                    MetadataUidStripeMode::MixedOrLegacyString => {
+                        if entries.iter().any(|e| {
+                            e.uuid
+                                .is_some_and(|u| seg.may_contain_id_in_stripe(s_dir.stripe_idx, &u))
+                        }) {
+                            return true;
+                        }
+                        entries.iter().any(|e| {
+                            e.vendor_plan.may_match_full(
+                                &|tok| filters.may_contain_token(tok),
+                                &|val| filters.may_contain_value(val),
+                                &|_| true,
+                            )
+                        })
+                    }
+                }
+            }
+            Self::And(cs) => cs.iter().all(|c| {
+                c.may_match_stripe_with_filters(seg, s_dir, filters, segment_may_have_spilled_root)
+            }),
+            Self::Or(cs) => {
+                cs.is_empty()
+                    || cs.iter().any(|c| {
+                        c.may_match_stripe_with_filters(
+                            seg,
+                            s_dir,
+                            filters,
+                            segment_may_have_spilled_root,
+                        )
+                    })
+            }
+        }
+    }
 }
 
 fn build_eq_value_pruning_plan(val: &str, trigram_indexed: bool) -> PruningPlan {
@@ -4653,16 +5323,33 @@ fn eval_node_json(
     }
 }
 
-fn op_has_json_escaped_control_chars(op: &CompiledOp) -> bool {
-    let has_ctrl = |s: &str| s.bytes().any(|b| b < 0x20);
+/// `true` when `op` may match an element of a JSON text whose raw bytes do not contain the
+/// tokens of the compared value, so a raw-token miss would be a false negative: characters that
+/// JSON writers escape. serde_json escapes only control characters, but the text comes from the
+/// vendor: Go writes `<` as `\u003c`, Python writes `é` as `\u00e9`. (Values that can equal a
+/// number, compared in parsed form, already have no plan: `is_likely_json_number_or_bool`.)
+/// `{` and `[` start the text of a container, whose object keys are not indexed.
+fn op_may_differ_from_json_text(op: &CompiledOp) -> bool {
+    let differs = |s: &str| {
+        s.bytes()
+            .any(|b| b < 0x20 || b >= 0x7f || matches!(b, b'<' | b'>' | b'&' | b'\'' | b'"' | b'{' | b'['))
+    };
     match op {
-        CompiledOp::Eq(v) | CompiledOp::Neq(v) => has_ctrl(v),
-        CompiledOp::InSet(set) => set.pruning_values.iter().any(|v| has_ctrl(v)),
-        CompiledOp::Contains { needle, .. } => has_ctrl(needle),
-        CompiledOp::ContainsIgnoreCase { needle_lower, .. } => has_ctrl(needle_lower),
+        CompiledOp::Eq(v) | CompiledOp::Neq(v) => differs(v),
+        CompiledOp::InSet(set) => set.pruning_values.iter().any(|v| differs(v)),
+        CompiledOp::Contains { needle, .. } => differs(needle),
+        CompiledOp::ContainsIgnoreCase { needle_lower, .. } => differs(needle_lower),
         CompiledOp::Regex(_) => true,
         _ => false,
     }
+}
+
+/// Raw-token-only plan for a column that may hold JSON text.
+fn build_json_text_token_plan(op: &CompiledOp) -> PruningPlan {
+    if op_may_differ_from_json_text(op) {
+        return PruningPlan::AlwaysScan;
+    }
+    strip_exact_values_and_trigrams(build_op_pruning_plan(op, false))
 }
 
 fn strip_exact_values_and_trigrams(plan: PruningPlan) -> PruningPlan {
@@ -4721,10 +5408,7 @@ fn build_packfile_pruning_plan(node: &CompiledFilterNode) -> PruningPlan {
                 return PruningPlan::AlwaysScan;
             }
             if packfile_field_may_live_in_json_string(&clean_field) {
-                if op_has_json_escaped_control_chars(op) {
-                    return PruningPlan::AlwaysScan;
-                }
-                return strip_exact_values_and_trigrams(build_op_pruning_plan(op, false));
+                return build_json_text_token_plan(op);
             }
             let trigram_ok = is_legacy_trigram_indexed(&clean_field);
             build_op_pruning_plan(op, trigram_ok)
@@ -4748,11 +5432,7 @@ fn build_packfile_pruning_plan(node: &CompiledFilterNode) -> PruningPlan {
                     format!("{clean_arr}.{sub}")
                 };
                 let p = if packfile_field_may_live_in_json_string(&full) {
-                    if op_has_json_escaped_control_chars(op) {
-                        PruningPlan::AlwaysScan
-                    } else {
-                        strip_exact_values_and_trigrams(build_op_pruning_plan(op, false))
-                    }
+                    build_json_text_token_plan(op)
                 } else {
                     build_op_pruning_plan(op, false)
                 };
@@ -5509,6 +6189,7 @@ mod tests {
             uncompressed_len: 10,
             has_msg_eq_raw: false,
             has_uid_eq_id: false,
+            has_time_eq_event_time: false,
             is_polymorphic: false,
             mini_chunks: Vec::new(),
             fsst_sym_table: Vec::new(),
@@ -5519,6 +6200,7 @@ mod tests {
             max_u64,
             small_int_mask,
             null_count,
+            ref_columns: Vec::new(),
         }
     }
 
@@ -7174,6 +7856,40 @@ mod tests {
             "NOT unmapped.user_groups='system:masters' must never short-circuit to proven-true"
         );
 
+        // 2b. A normalized field with `unmapped.*` fallbacks (`auth_factor.name` in OCSF 1.x) may
+        //     be refuted by its raw tokens only: they are in the text of a JSON array too. The
+        //     whole value and its trigrams, and values a JSON writer escapes, refute nothing.
+        let auth_dir = make_zone_stripe(vec![
+            ("unmapped.factor", str_col()),
+            ("auth_factor.name", str_col()),
+            ("unmapped_tail", str_col()),
+        ]);
+        assert_eq!(
+            compare_field_fuse_refute(&auth_dir, "auth_factor.name", false),
+            FuseRefute::RawTokensOnly
+        );
+        let auth_plan = |value: &str| {
+            build_schema_pruning_plan_with_version(
+                &CompiledFilterNode::Compare {
+                    field: "auth_factor.name".to_string(),
+                    op: CompiledOp::Eq(value.to_string()),
+                },
+                TRIGRAM_INDEX_VERSION_V2,
+            )
+        };
+        let stripes = std::slice::from_ref(&auth_dir);
+        let json_array_tokens = extract_raw_tokens(r#"["OKTA_VERIFY_PUSH","sms"]"#);
+        let has_token = |t: &str| json_array_tokens.iter().any(|x| x == t);
+        let no_value = |_: &str| false;
+        let may_match = |value: &str| {
+            auth_plan(value).may_match_raw_tokens_in_segment(stripes, false, &has_token, &no_value)
+        };
+        assert!(may_match("OKTA_VERIFY_PUSH"), "an element of a JSON array must not be pruned");
+        assert!(!may_match("NO_SUCH_FACTOR_XYZ"), "an absent value must be pruned");
+        assert!(may_match("no<such"), "Go writes `<` as \\u003c: never pruned");
+        assert!(auth_plan("NO_SUCH_FACTOR_XYZ").can_refute_in_stripe(&auth_dir, false));
+        assert!(!auth_plan("no\nsuch").can_refute_in_stripe(&auth_dir, false));
+
         // 3. `packfile_pruning_plan()` omits `ExactValue` and `AllTrigrams` for `unmapped.*`,
         //    `ext.*`, bare-unmapped-eligible names, and dotted paths that may live in JSON strings,
         //    while keeping `AllRawTokens` on safe dotted OCSF paths!
@@ -7239,5 +7955,16 @@ mod tests {
             assert!(ac.is_match(&format!("cmd.exe /c {} end", kw.to_uppercase())), "{kw}");
         }
         assert!(!ac.is_match("cmd.exe /c keyword-end"));
+    }
+
+    /// NAN-6526 Fable P2-2: `could_be_uuid_substring_str` accepts BOTH lowercase and uppercase hex
+    /// substrings so case-sensitive parent-struct trigram guards never falsely prune uppercase UUIDs.
+    #[test]
+    fn nan_6526_fable_p2_2_could_be_uuid_substring_handles_uppercase_hex() {
+        assert!(could_be_uuid_substring_str("550e8400-e29b"));
+        assert!(could_be_uuid_substring_str("550E8400-E29B"));
+        assert!(could_be_uuid_substring_str("550E8400-e29b-41D4-A716-446655440000"));
+        assert!(!could_be_uuid_substring_str("ZZZZ-1234"));
+        assert!(!could_be_uuid_substring_str("550E8400--E29B"));
     }
 }

@@ -109,13 +109,62 @@ enum StreamDownloadOutcome {
     ErrorBody(Vec<u8>),
 }
 
+/// One failed attempt of a streaming `GET`.
+struct StreamGetError {
+    retryable: bool,
+    /// The body was arriving when the attempt broke (e.g. a reset mid-download). Only such an
+    /// attempt may be retried under the long download deadline; an endpoint that never answered or
+    /// went silent stays under the normal request deadline (NAN-6479).
+    broke_mid_stream: bool,
+    err: StorageError,
+}
+
+impl StreamGetError {
+    fn new(retryable: bool, err: StorageError) -> Self {
+        Self { retryable, broke_mid_stream: false, err }
+    }
+}
+
+/// Send a streaming `GET` and wait at most `stall_timeout` for its response headers.
+///
+/// The request itself carries the long whole-download timeout ([`LARGE_UPLOAD_MIN_TIMEOUT`]), so
+/// without this bound an endpoint that accepts the connection and never answers held the caller
+/// for 300s instead of the configured per-request timeout (NAN-6479).
+async fn send_streaming_get(
+    req: reqwest::RequestBuilder,
+    stall_timeout: Duration,
+    backend: &'static str,
+    what: &str,
+) -> std::result::Result<reqwest::Response, StreamGetError> {
+    match tokio::time::timeout(stall_timeout, req.send()).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => Err(StreamGetError::new(
+            is_retryable_reqwest_error(&e),
+            StorageError::ObjectStore {
+                backend,
+                detail: format!("{what} failed: {}", e.without_url()),
+            },
+        )),
+        Err(_) => Err(StreamGetError::new(
+            true,
+            StorageError::ObjectStore {
+                backend,
+                detail: format!("{what} failed: no response within {stall_timeout:?}"),
+            },
+        )),
+    }
+}
+
+/// Stream `resp` to `dest`. Each wait for the next body chunk is bounded by `stall_timeout`, so a
+/// connection that goes silent mid-body fails promptly while a slow but moving download may use
+/// the request's whole-download timeout.
 async fn stream_reqwest_response_to_path(
     mut resp: reqwest::Response,
     dest: &Path,
     backend: &'static str,
     err_target: &str,
-) -> std::result::Result<(u16, reqwest::header::HeaderMap, StreamDownloadOutcome), (bool, StorageError)>
-{
+    stall_timeout: Duration,
+) -> std::result::Result<(u16, reqwest::header::HeaderMap, StreamDownloadOutcome), StreamGetError> {
     use tokio::io::AsyncWriteExt;
 
     let status = resp.status().as_u16();
@@ -123,16 +172,15 @@ async fn stream_reqwest_response_to_path(
     if !(200..=299).contains(&status) {
         let mut err_body = Vec::new();
         while err_body.len() < STREAM_ERROR_BODY_CAP_BYTES {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
+            match tokio::time::timeout(stall_timeout, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
                     let take = (STREAM_ERROR_BODY_CAP_BYTES - err_body.len()).min(chunk.len());
                     err_body.extend_from_slice(&chunk[..take]);
                     if take < chunk.len() {
                         break;
                     }
                 }
-                Ok(None) => break,
-                Err(_) => break,
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
             }
         }
         return Ok((status, headers, StreamDownloadOutcome::ErrorBody(err_body)));
@@ -141,27 +189,43 @@ async fn stream_reqwest_response_to_path(
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                return Err((false, StorageError::Io(e)));
+                return Err(StreamGetError::new(false, StorageError::Io(e)));
             }
         }
     }
     let file = match tokio::fs::File::create(dest).await {
         Ok(f) => f,
-        Err(e) => return Err((false, StorageError::Io(e))),
+        Err(e) => return Err(StreamGetError::new(false, StorageError::Io(e))),
     };
     let mut writer = tokio::io::BufWriter::with_capacity(STREAM_DOWNLOAD_CHUNK_BYTES, file);
     let mut hasher = Sha256Hasher::new();
     let mut total_written = 0u64;
 
     loop {
-        match resp.chunk().await {
+        let next = match tokio::time::timeout(stall_timeout, resp.chunk()).await {
+            Ok(next) => next,
+            Err(_) => {
+                drop(writer);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(StreamGetError::new(
+                    true,
+                    StorageError::ObjectStore {
+                        backend,
+                        detail: format!(
+                            "failed streaming HTTP response body{err_target}: no data within {stall_timeout:?} after {total_written} bytes"
+                        ),
+                    },
+                ));
+            }
+        };
+        match next {
             Ok(Some(chunk)) => {
                 if chunk.is_empty() {
                     continue;
                 }
                 if let Err(e) = writer.write_all(&chunk).await {
                     let _ = tokio::fs::remove_file(dest).await;
-                    return Err((false, StorageError::Io(e)));
+                    return Err(StreamGetError::new(false, StorageError::Io(e)));
                 }
                 hasher.update(&chunk);
                 total_written = total_written.saturating_add(chunk.len() as u64);
@@ -170,22 +234,23 @@ async fn stream_reqwest_response_to_path(
             Err(e) => {
                 let _ = tokio::fs::remove_file(dest).await;
                 let retryable = is_retryable_reqwest_error(&e);
-                return Err((
+                return Err(StreamGetError {
                     retryable,
-                    StorageError::ObjectStore {
+                    broke_mid_stream: total_written > 0,
+                    err: StorageError::ObjectStore {
                         backend,
                         detail: format!(
                             "failed streaming HTTP response body{err_target}: {}",
                             e.without_url()
                         ),
                     },
-                ));
+                });
             }
         }
     }
     if let Err(e) = writer.flush().await {
         let _ = tokio::fs::remove_file(dest).await;
-        return Err((false, StorageError::Io(e)));
+        return Err(StreamGetError::new(false, StorageError::Io(e)));
     }
     let sha = hex_encode(&hasher.finalize());
     Ok((
@@ -3039,6 +3104,20 @@ impl S3Config {
         Self::new(endpoint, bucket, "auto", access_key, secret_key).with_path_style(true)
     }
 
+    /// Preset for **Oracle Cloud (OCI) Object Storage**
+    /// (`https://<namespace>.compat.objectstorage.<region>.oraclecloud.com`, `path_style = true`).
+    pub fn for_oci(
+        namespace: &str,
+        region: &str,
+        bucket: impl Into<String>,
+        access_key: impl Into<String>,
+        secret_key: impl Into<String>,
+    ) -> Result<Self> {
+        let region = normalize_oci_region(region)?;
+        let endpoint = oci_s3_compat_endpoint(namespace, &region)?;
+        Ok(Self::new(endpoint, bucket, region, access_key, secret_key).with_path_style(true))
+    }
+
     /// Preset for **AWS S3** (`https://s3.<region>.amazonaws.com`, virtual-host style by default).
     pub fn for_aws_s3(
         region: impl Into<String>,
@@ -3112,6 +3191,7 @@ const MAX_CREDENTIAL_TOKEN_FILE_BYTES: u64 = 256 * 1024;
 /// Default is [`ColdTierProvider::None`] (100% self-hosted NVMe-only with zero required object store).
 /// Supported providers: **AWS S3**, **Google Cloud Storage (GCS)** (S3-interop HMAC + native Bearer/ADC/Workload-Identity),
 /// **Azure Blob Storage** (SharedKey HMAC-SHA256 + SAS + Entra/Managed Identity), **Cloudflare R2**,
+/// **Oracle Cloud (OCI) Object Storage** (S3 Compatibility API + Customer Secret Keys),
 /// **RustFS (latest)**, and **Local Filesystem** (discontinued `minio` is explicitly rejected in favor of RustFS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -3124,10 +3204,11 @@ pub enum ColdTierProvider {
     Azure,
     R2,
     RustFs,
+    Oci,
 }
 
 impl ColdTierProvider {
-    /// Parse a provider string (`none`, `local`, `s3`, `gcs`, `azure`, `r2`, `rustfs`).
+    /// Parse a provider string (`none`, `local`, `s3`, `gcs`, `azure`, `r2`, `rustfs`, `oci`).
     pub fn parse(raw: &str) -> Result<Self> {
         let norm = raw.trim().to_ascii_lowercase();
         match norm.as_str() {
@@ -3142,6 +3223,7 @@ impl ColdTierProvider {
             }
             "r2" | "cloudflare" | "cloudflare_r2" | "cloudflare-r2" => Ok(Self::R2),
             "rustfs" | "rust-fs" | "rust_fs" => Ok(Self::RustFs),
+            "oci" | "oracle" | "oracle_cloud" | "oracle-cloud" => Ok(Self::Oci),
             "minio" => Err(StorageError::ObjectStore {
                 backend: "ColdTierConfig",
                 detail: "provider `minio` is discontinued and unsupported; migrate to latest RustFS (`NANO_COLD_TIER_PROVIDER=rustfs`)"
@@ -3150,7 +3232,7 @@ impl ColdTierProvider {
             other => Err(StorageError::ObjectStore {
                 backend: "ColdTierConfig",
                 detail: format!(
-                    "unsupported NANO_COLD_TIER_PROVIDER {other:?} (expected one of: none, local, s3, gcs, azure, r2, rustfs)"
+                    "unsupported NANO_COLD_TIER_PROVIDER {other:?} (expected one of: none, local, s3, gcs, azure, r2, rustfs, oci)"
                 ),
             }),
         }
@@ -3158,7 +3240,7 @@ impl ColdTierProvider {
 
     /// Infer provider from a canonical URI (`s3://`, `gs://`, `gcs://`, `az://`, `azblob://`,
     /// `abfs://`, `abfss://`, `https://*.blob.core.windows.net/...`, `https://storage.googleapis.com/...`,
-    /// `r2://`, `rustfs://`, `file://`).
+    /// `r2://`, `rustfs://`, `oci://`, `file://`).
     pub fn from_uri_scheme(uri: &str) -> Option<Self> {
         let trimmed = uri.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -3183,6 +3265,8 @@ impl ColdTierProvider {
             Some(Self::R2)
         } else if lower.starts_with("rustfs://") {
             Some(Self::RustFs)
+        } else if lower.starts_with("oci://") {
+            Some(Self::Oci)
         } else {
             None
         }
@@ -3198,6 +3282,7 @@ impl ColdTierProvider {
             Self::Azure => "azure",
             Self::R2 => "r2",
             Self::RustFs => "rustfs",
+            Self::Oci => "oci",
         }
     }
 
@@ -3211,6 +3296,7 @@ impl ColdTierProvider {
             Self::Azure => "Azure Blob Storage",
             Self::R2 => "Cloudflare R2",
             Self::RustFs => "RustFS",
+            Self::Oci => "Oracle Cloud (OCI) Object Storage",
         }
     }
 
@@ -3221,7 +3307,7 @@ impl ColdTierProvider {
 
     #[inline]
     pub fn is_s3_compat(&self) -> bool {
-        matches!(self, Self::S3 | Self::R2 | Self::RustFs)
+        matches!(self, Self::S3 | Self::R2 | Self::RustFs | Self::Oci)
     }
 
     /// Canonical URI scheme used when recording `ColdSegmentRef::object_uri`.
@@ -3235,6 +3321,7 @@ impl ColdTierProvider {
             Self::Azure => "az",
             Self::R2 => "r2",
             Self::RustFs => "rustfs",
+            Self::Oci => "oci",
         }
     }
 }
@@ -3323,15 +3410,17 @@ pub struct ColdTierConfig {
     pub provider: ColdTierProvider,
     /// Endpoint URL (`http://127.0.0.1:9000` for RustFS, `https://<account>.r2.cloudflarestorage.com`
     /// for R2, `https://storage.googleapis.com` for GCS, `https://<account>.blob.core.windows.net`
-    /// for Azure, optional custom S3 endpoint) OR local filesystem directory path for `Local`.
+    /// for Azure, `https://<namespace>.compat.objectstorage.<region>.oraclecloud.com` for OCI,
+    /// optional custom S3 endpoint) OR local filesystem directory path for `Local`.
     pub endpoint: Option<String>,
-    /// Object storage bucket or Azure container name (required for `S3`, `Gcs`, `Azure`, `R2`, `RustFs`).
+    /// Object storage bucket or Azure container name (required for `S3`, `Gcs`, `Azure`, `R2`, `RustFs`, `Oci`).
     pub bucket: Option<String>,
     /// Optional logical key prefix inside the bucket/container or local cold directory.
     pub prefix: String,
-    /// Signing region (`"us-east-1"` default for S3/RustFS, `"auto"` default for R2/GCS, `"azure"` for Azure).
+    /// Signing region (`"us-east-1"` default for S3/RustFS, `"auto"` default for R2/GCS, `"azure"` for Azure;
+    /// required for OCI, which has no safe default).
     pub region: String,
-    /// Path-style addressing (`true` by default for RustFS, R2, GCS, Azure, and custom S3 endpoints;
+    /// Path-style addressing (`true` by default for RustFS, R2, OCI, GCS, Azure, and custom S3 endpoints;
     /// `false` by default for standard AWS S3).
     pub path_style: bool,
     /// Access key ID (`NANO_COLD_TIER_ACCESS_KEY_ID` / `AWS_ACCESS_KEY_ID` / `GCS_HMAC_ACCESS_KEY_ID`).
@@ -3919,6 +4008,28 @@ impl ColdTierConfig {
         }
     }
 
+    /// **Oracle Cloud (OCI) Object Storage** cold-tier configuration through its S3 Compatibility
+    /// API (`path_style = true`). The keys are an OCI *Customer Secret Key* pair.
+    pub fn oci(
+        namespace: &str,
+        region: &str,
+        bucket: impl Into<String>,
+        access_key_id: impl Into<String>,
+        secret_access_key: impl Into<String>,
+    ) -> Result<Self> {
+        let region = normalize_oci_region(region)?;
+        Ok(Self {
+            provider: ColdTierProvider::Oci,
+            endpoint: Some(oci_s3_compat_endpoint(namespace, &region)?),
+            bucket: Some(bucket.into()),
+            region,
+            path_style: true,
+            access_key_id: Some(access_key_id.into()),
+            secret_access_key: Some(secret_access_key.into()),
+            ..Self::disabled()
+        })
+    }
+
     /// **AWS S3** cold-tier configuration (`path_style = false` by default).
     pub fn aws_s3(
         region: impl Into<String>,
@@ -4232,7 +4343,7 @@ impl ColdTierConfig {
         // Parse URI shorthands (`file:///path`, `s3://bucket/prefix`, `gs://bucket/prefix`,
         // `gcs://bucket/prefix`, `az://container/prefix`, `az://acct.blob.core.windows.net/c/p`,
         // `abfs[s]://...`, `https://*.blob.core.windows.net/...`, `https://storage.googleapis.com/...`,
-        // `r2://bucket/prefix`, `rustfs://bucket/prefix`, or `http(s)://endpoint`).
+        // `r2://bucket/prefix`, `rustfs://bucket/prefix`, `oci://bucket/prefix`, or `http(s)://endpoint`).
         let mut inferred_provider: Option<ColdTierProvider> = None;
         let mut endpoint: Option<String> = raw_endpoint;
         if let Some(ref uri) = raw_uri {
@@ -4324,6 +4435,17 @@ impl ColdTierConfig {
                         prefix = p;
                     }
                 }
+            } else if let Some(rest) = uri.strip_prefix("oci://") {
+                inferred_provider = Some(ColdTierProvider::Oci);
+                let (b, p) = parse_bucket_uri(rest);
+                if bucket.is_none() {
+                    bucket = b;
+                }
+                if prefix.is_empty() {
+                    if let Some(p) = p {
+                        prefix = p;
+                    }
+                }
             } else if uri.starts_with("http://") || uri.starts_with("https://") {
                 if endpoint.is_none() {
                     endpoint = Some(uri.clone());
@@ -4380,13 +4502,27 @@ impl ColdTierConfig {
             endpoint = azure_conn.get("blobendpoint").cloned();
         }
 
+        // OCI: `NANO_COLD_TIER_OCI_NAMESPACE` + `NANO_COLD_TIER_REGION` build the endpoint. There is
+        // no default region: a wrong one only fails later, as an opaque signature error.
+        let mut oci_region: Option<String> = None;
+        if provider == ColdTierProvider::Oci {
+            let (ep, region) = resolve_oci_endpoint(
+                endpoint.as_deref(),
+                get("NANO_COLD_TIER_OCI_NAMESPACE").as_deref(),
+                get("NANO_COLD_TIER_REGION").as_deref(),
+            )?;
+            endpoint = Some(ep);
+            oci_region = Some(region);
+        }
+
         let default_region = match provider {
             ColdTierProvider::R2 | ColdTierProvider::Gcs => "auto",
             ColdTierProvider::Azure => "azure",
             ColdTierProvider::Local => "local",
             _ => "us-east-1",
         };
-        let region = get("NANO_COLD_TIER_REGION")
+        let region = oci_region
+            .or_else(|| get("NANO_COLD_TIER_REGION"))
             .or_else(|| {
                 if provider == ColdTierProvider::S3 {
                     get("AWS_REGION").or_else(|| get("AWS_DEFAULT_REGION"))
@@ -4400,6 +4536,7 @@ impl ColdTierConfig {
         let default_path_style = match provider {
             ColdTierProvider::RustFs
             | ColdTierProvider::R2
+            | ColdTierProvider::Oci
             | ColdTierProvider::Gcs
             | ColdTierProvider::Azure
             | ColdTierProvider::Local
@@ -4816,7 +4953,9 @@ impl ColdTierConfig {
                     .filter(|s| !s.is_empty())
                     .map(|acct| format!("https://{acct}.blob.core.windows.net"))
             }),
-            ColdTierProvider::R2 | ColdTierProvider::RustFs => self.endpoint.clone(),
+            ColdTierProvider::R2 | ColdTierProvider::RustFs | ColdTierProvider::Oci => {
+                self.endpoint.clone()
+            }
         }
     }
 
@@ -5043,6 +5182,12 @@ impl ColdTierConfig {
         if has_static {
             return Ok(S3CredentialsProvider::Static);
         }
+        if self.provider == ColdTierProvider::Oci {
+            return Err(StorageError::ObjectStore {
+                backend: "ColdTierConfig",
+                detail: "provider `oci` requires an OCI Customer Secret Key: set NANO_COLD_TIER_ACCESS_KEY_ID and NANO_COLD_TIER_SECRET_ACCESS_KEY (instance and workload principals do not work with the S3 Compatibility API)".into(),
+            });
+        }
         if self.provider != ColdTierProvider::S3 {
             return Err(StorageError::ObjectStore {
                 backend: "ColdTierConfig",
@@ -5207,7 +5352,10 @@ impl ColdTierConfig {
                 }
                 Ok(())
             }
-            ColdTierProvider::S3 | ColdTierProvider::R2 | ColdTierProvider::RustFs => {
+            ColdTierProvider::S3
+            | ColdTierProvider::R2
+            | ColdTierProvider::RustFs
+            | ColdTierProvider::Oci => {
                 let ep = self.effective_endpoint().ok_or_else(|| StorageError::ObjectStore {
                     backend: "ColdTierConfig",
                     detail: format!(
@@ -5216,6 +5364,9 @@ impl ColdTierConfig {
                     ),
                 })?;
                 let parsed_ep = parse_endpoint(&ep)?;
+                if self.provider == ColdTierProvider::Oci {
+                    self.validate_oci(&parsed_ep)?;
+                }
                 let bucket = self
                     .bucket
                     .as_deref()
@@ -5285,7 +5436,7 @@ impl ColdTierConfig {
                 if self.sse_c_key.is_some() {
                     return Err(StorageError::ObjectStore {
                         backend: "ColdTierConfig",
-                        detail: "SSE-C (NANO_COLD_TIER_SSE_C_KEY / NANO_COLD_TIER_SSE_C_MODE) is only supported for S3-compatible providers (s3, r2, rustfs)".into(),
+                        detail: "SSE-C (NANO_COLD_TIER_SSE_C_KEY / NANO_COLD_TIER_SSE_C_MODE) is only supported for S3-compatible providers (s3, r2, rustfs, oci)".into(),
                     });
                 }
                 if self.sse_algorithm.is_some() {
@@ -5356,7 +5507,7 @@ impl ColdTierConfig {
                 if self.sse_c_key.is_some() {
                     return Err(StorageError::ObjectStore {
                         backend: "ColdTierConfig",
-                        detail: "SSE-C (NANO_COLD_TIER_SSE_C_KEY / NANO_COLD_TIER_SSE_C_MODE) is only supported for S3-compatible providers (s3, r2, rustfs)".into(),
+                        detail: "SSE-C (NANO_COLD_TIER_SSE_C_KEY / NANO_COLD_TIER_SSE_C_MODE) is only supported for S3-compatible providers (s3, r2, rustfs, oci)".into(),
                     });
                 }
                 if self.sse_algorithm.is_some() {
@@ -5402,6 +5553,42 @@ impl ColdTierConfig {
         }
     }
 
+    /// OCI-only rules, on top of the shared S3-compatible ones.
+    fn validate_oci(&self, endpoint: &ParsedEndpoint) -> Result<()> {
+        let fail = |detail: String| -> Result<()> {
+            Err(StorageError::ObjectStore {
+                backend: "ColdTierConfig",
+                detail,
+            })
+        };
+        let host = endpoint_host(endpoint);
+        // Also catches a Compose default such as `http://rustfs:9000` left in place.
+        if endpoint.scheme != "https" && !is_loopback_host(&endpoint.host_authority) {
+            return fail(format!(
+                "provider `oci` requires an https:// endpoint, got host {host:?}; set NANO_COLD_TIER_OCI_NAMESPACE and NANO_COLD_TIER_REGION with no NANO_COLD_TIER_ENDPOINT, or set NANO_COLD_TIER_ENDPOINT to https://<namespace>.compat.objectstorage.<region>.oraclecloud.com"
+            ));
+        }
+        let region = normalize_oci_region(&self.region)?;
+        if let Some((_, host_region)) = parse_oci_compat_host(host) {
+            if host_region != region {
+                return fail(format!(
+                    "provider `oci` region {region:?} does not match the endpoint region {host_region:?}"
+                ));
+            }
+        }
+        if !self.path_style {
+            return fail("provider `oci` requires path-style addressing; remove NANO_COLD_TIER_PATH_STYLE=false".into());
+        }
+        if self.sse_algorithm.is_some()
+            || self.kms_key_id.is_some()
+            || self.bucket_key_enabled.is_some()
+            || !self.tenant_kms_keys.is_empty()
+        {
+            return fail("provider `oci` does not support NANO_COLD_TIER_SSE, NANO_COLD_TIER_KMS_KEY_ID, NANO_COLD_TIER_BUCKET_KEY_ENABLED or NANO_COLD_TIER_TENANT_KMS_KEYS. OCI always encrypts objects at rest; to use your own key, assign an OCI Vault key to the bucket".into());
+        }
+        Ok(())
+    }
+
     /// Build a human-readable, credential-free canonical URI for a logical cold object key.
     pub fn object_uri(&self, logical_key: &str) -> String {
         let key_trimmed = logical_key.trim_start_matches('/');
@@ -5437,7 +5624,8 @@ impl ColdTierConfig {
             ColdTierProvider::S3
             | ColdTierProvider::Gcs
             | ColdTierProvider::R2
-            | ColdTierProvider::RustFs => {
+            | ColdTierProvider::RustFs
+            | ColdTierProvider::Oci => {
                 let bucket = self.bucket.as_deref().unwrap_or("");
                 format!("{}://{bucket}/{full}", self.provider.uri_scheme())
             }
@@ -5462,7 +5650,10 @@ impl ColdTierConfig {
                 let store = LocalFsObjectStore::new(root)?;
                 Ok(Some(Arc::new(store)))
             }
-            ColdTierProvider::S3 | ColdTierProvider::R2 | ColdTierProvider::RustFs => {
+            ColdTierProvider::S3
+            | ColdTierProvider::R2
+            | ColdTierProvider::RustFs
+            | ColdTierProvider::Oci => {
                 let ep = self.effective_endpoint().unwrap_or_default();
                 let creds_provider = self.resolve_s3_credentials_provider()?;
                 let mut s3_cfg = S3Config::new(
@@ -5683,6 +5874,160 @@ struct ParsedEndpoint {
     scheme: String,
     host_authority: String,
     base_path: String,
+}
+
+/// Host part of an endpoint authority, without the port.
+fn endpoint_host(endpoint: &ParsedEndpoint) -> &str {
+    let authority = endpoint.host_authority.as_str();
+    authority.split(':').next().unwrap_or(authority)
+}
+
+/// Split an OCI S3 Compatibility host, `<namespace>.compat.objectstorage.<region>.<realm domain>`,
+/// into `(namespace, region)`. Oracle documents two commercial realm domains (`oraclecloud.com`
+/// and `oci.customer-oci.com`) and other realms use their own, so the domain is not checked.
+fn parse_oci_compat_host(host: &str) -> Option<(String, String)> {
+    let lower = host.to_ascii_lowercase();
+    let (namespace, rest) = lower.split_once(".compat.objectstorage.")?;
+    let (region, domain) = rest.split_once('.')?;
+    (!namespace.is_empty() && !region.is_empty() && !domain.is_empty())
+        .then(|| (namespace.to_string(), region.to_string()))
+}
+
+/// Validate an OCI Object Storage namespace. It becomes a host label, so nothing that could
+/// change the host (dots, slashes, `@`, ports) is accepted.
+fn normalize_oci_namespace(raw: &str) -> Result<String> {
+    let ns = raw.trim().to_ascii_lowercase();
+    if ns.is_empty()
+        || ns.len() > 63
+        || !ns
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(StorageError::ObjectStore {
+            backend: "ColdTierConfig",
+            detail: format!(
+                "invalid NANO_COLD_TIER_OCI_NAMESPACE {raw:?} (expected the Object Storage namespace printed by `oci os ns get`: letters, digits, `-` and `_` only)"
+            ),
+        });
+    }
+    Ok(ns)
+}
+
+/// Validate an OCI region identifier such as `us-ashburn-1`. Short keys (`iad`) are refused:
+/// SigV4 signing needs the full identifier.
+fn normalize_oci_region(raw: &str) -> Result<String> {
+    let region = raw.trim().to_ascii_lowercase();
+    let well_formed = region.len() <= 63
+        && region.split('-').count() >= 3
+        && region
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && region
+            .rsplit('-')
+            .next()
+            .is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()));
+    // `us-east-1` is well formed but is AWS's region and our chart and Compose default: here it
+    // means the region was never set.
+    if !well_formed || region == "us-east-1" {
+        return Err(StorageError::ObjectStore {
+            backend: "ColdTierConfig",
+            detail: format!(
+                "provider `oci` requires NANO_COLD_TIER_REGION as a full OCI region identifier such as us-ashburn-1 (got {raw:?})"
+            ),
+        });
+    }
+    Ok(region)
+}
+
+/// Amazon S3 Compatibility API endpoint for an OCI namespace in the commercial realm.
+pub fn oci_s3_compat_endpoint(namespace: &str, region: &str) -> Result<String> {
+    Ok(format!(
+        "https://{}.compat.objectstorage.{}.oraclecloud.com",
+        normalize_oci_namespace(namespace)?,
+        normalize_oci_region(region)?
+    ))
+}
+
+/// Resolve the `(endpoint, region)` of an OCI cold tier from an optional explicit endpoint,
+/// namespace and region, refusing combinations that disagree with each other.
+fn resolve_oci_endpoint(
+    endpoint: Option<&str>,
+    namespace: Option<&str>,
+    region: Option<&str>,
+) -> Result<(String, String)> {
+    let Some(endpoint) = endpoint else {
+        let Some(namespace) = namespace else {
+            return Err(StorageError::ObjectStore {
+                backend: "ColdTierConfig",
+                detail: "provider `oci` requires NANO_COLD_TIER_OCI_NAMESPACE (from `oci os ns get`) and NANO_COLD_TIER_REGION, or a full NANO_COLD_TIER_ENDPOINT".into(),
+            });
+        };
+        let region = normalize_oci_region(region.unwrap_or_default())?;
+        return Ok((oci_s3_compat_endpoint(namespace, &region)?, region));
+    };
+    let parsed = parse_endpoint(endpoint)?;
+    let from_host = parse_oci_compat_host(endpoint_host(&parsed));
+    if let Some(namespace) = namespace {
+        let namespace = normalize_oci_namespace(namespace)?;
+        if from_host.as_ref().map(|(ns, _)| ns.as_str()) != Some(namespace.as_str()) {
+            return Err(StorageError::ObjectStore {
+                backend: "ColdTierConfig",
+                detail: format!(
+                    "NANO_COLD_TIER_ENDPOINT host {:?} is not the OCI S3 endpoint of NANO_COLD_TIER_OCI_NAMESPACE {namespace:?}; remove one of them, or set the endpoint to https://{namespace}.compat.objectstorage.<region>.oraclecloud.com",
+                    endpoint_host(&parsed)
+                ),
+            });
+        }
+    }
+    let region = match (region, from_host) {
+        (Some(region), _) => normalize_oci_region(region)?,
+        (None, Some((_, host_region))) => normalize_oci_region(&host_region)?,
+        (None, None) => normalize_oci_region("")?,
+    };
+    Ok((endpoint.to_string(), region))
+}
+
+/// Outcome of [`verify_conditional_writes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalWriteSupport {
+    /// The store refused every stale write and accepted the valid one.
+    Enforced,
+    /// The store accepted a write it had to refuse: sharing it between writers can lose data.
+    Ignored(String),
+}
+
+/// Check that a live store enforces `If-None-Match: *` and `If-Match`, which the shared multi-VM
+/// catalog relies on to stop two writers from overwriting each other. Writes, then deletes, one
+/// small object under a unique key. `Err` means the check could not finish (network,
+/// credentials, or the store refused the headers outright), not that the store is unsafe.
+pub fn verify_conditional_writes(store: &dyn ObjectStore) -> Result<ConditionalWriteSupport> {
+    let key = format!("__nano_cas_probe__/{}", uuid::Uuid::new_v4());
+    let outcome = check_conditional_writes(store, &key);
+    if let Err(err) = store.delete(&key) {
+        tracing::warn!(key, error = %err, "could not delete the conditional-write check object");
+    }
+    outcome
+}
+
+fn check_conditional_writes(store: &dyn ObjectStore, key: &str) -> Result<ConditionalWriteSupport> {
+    let ignored = |what: &str| Ok(ConditionalWriteSupport::Ignored(what.to_string()));
+    store.put_if_match(key, b"first", None)?;
+    match store.put_if_match(key, b"duplicate create", None) {
+        Err(StorageError::CasConflict { .. }) => {}
+        Ok(_) => return ignored("If-None-Match: * did not stop a second create"),
+        Err(err) => return Err(err),
+    }
+    let current = store.head(key)?.etag;
+    match store.put_if_match(key, b"stale update", Some("00000000000000000000000000000000")) {
+        Err(StorageError::CasConflict { .. }) => {}
+        Ok(_) => return ignored("If-Match did not stop an update with a stale ETag"),
+        Err(err) => return Err(err),
+    }
+    store.put_if_match(key, b"valid update", Some(&current))?;
+    if store.get_all(key)? != b"valid update" {
+        return ignored("the object did not hold the last accepted write");
+    }
+    Ok(ConditionalWriteSupport::Enforced)
 }
 
 fn parse_endpoint(raw: &str) -> Result<ParsedEndpoint> {
@@ -6455,7 +6800,8 @@ impl S3CompatObjectStore {
                 || host_lc == "r2.cloudflarestorage.com"
                 || host_lc.ends_with(".r2.cloudflarestorage.com")
                 || host_lc == "blob.core.windows.net"
-                || host_lc.ends_with(".blob.core.windows.net");
+                || host_lc.ends_with(".blob.core.windows.net")
+                || parse_oci_compat_host(&host_lc).is_some();
             if is_managed_cloud_host {
                 return Err(StorageError::ObjectStore {
                     backend: "S3CompatObjectStore",
@@ -7306,11 +7652,14 @@ impl S3CompatObjectStore {
         let (host_header, canonical_uri, _) = self.build_request_target(Some(object_full_key), "");
         let max_attempts = self.config.max_attempts.max(1);
         let retry_seed = object_full_key;
-        let timeout_override = Some(self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT));
+        let download_timeout = self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT);
+        let stall_timeout = self.config.timeout;
 
         let is_probe = self.circuit_breaker.allow_request("S3CompatObjectStore")?;
         let cb_guard = BreakerProbeGuard::new(&self.circuit_breaker, is_probe);
-        let op_deadline = operation_retry_deadline(self.config.timeout, timeout_override);
+        let op_deadline = operation_retry_deadline(self.config.timeout, None);
+        let download_deadline =
+            operation_retry_deadline(self.config.timeout, Some(download_timeout));
 
         let is_dynamic_creds =
             !matches!(self.config.credentials_provider, S3CredentialsProvider::Static);
@@ -7367,29 +7716,24 @@ impl S3CompatObjectStore {
                     .header("x-amz-content-sha256", payload_hash_cl)
                     .header("x-amz-date", amz_date)
                     .header("authorization", sig.authorization);
-                if let Some(t) = timeout_override {
-                    req = req.timeout(t);
-                }
+                req = req.timeout(download_timeout);
                 if let Some(tok) = session_token {
                     req = req.header("x-amz-security-token", tok);
                 }
                 for (k, v) in extra_owned {
                     req = req.header(k, v);
                 }
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let retryable = is_retryable_reqwest_error(&e);
-                        return Err((
-                            retryable,
-                            StorageError::ObjectStore {
-                                backend: "S3CompatObjectStore",
-                                detail: format!("HTTP request failed: {}", e.without_url()),
-                            },
-                        ));
-                    }
-                };
-                stream_reqwest_response_to_path(resp, &dest_owned, "S3CompatObjectStore", "").await
+                let resp =
+                    send_streaming_get(req, stall_timeout, "S3CompatObjectStore", "HTTP request")
+                        .await?;
+                stream_reqwest_response_to_path(
+                    resp,
+                    &dest_owned,
+                    "S3CompatObjectStore",
+                    "",
+                    stall_timeout,
+                )
+                .await
             });
 
             match send_res {
@@ -7456,10 +7800,12 @@ impl S3CompatObjectStore {
                     }
                     return Ok((status, headers, outcome));
                 }
-                Err((retryable, err)) => {
+                Err(StreamGetError { retryable, broke_mid_stream, err }) => {
+                    let retry_deadline =
+                        if broke_mid_stream { download_deadline } else { op_deadline };
                     if attempt + 1 < max_attempts
                         && retryable
-                        && std::time::Instant::now() < op_deadline
+                        && std::time::Instant::now() < retry_deadline
                     {
                         let delay = compute_retry_backoff(
                             attempt,
@@ -7468,7 +7814,7 @@ impl S3CompatObjectStore {
                             None,
                         );
                         let remaining =
-                            op_deadline.saturating_duration_since(std::time::Instant::now());
+                            retry_deadline.saturating_duration_since(std::time::Instant::now());
                         if !remaining.is_zero() {
                             let sleep_for = delay.min(remaining);
                             tracing::warn!(
@@ -9865,11 +10211,14 @@ impl GcsObjectStore {
         dest: &Path,
     ) -> Result<(u16, reqwest::header::HeaderMap, StreamDownloadOutcome)> {
         let max_attempts = self.config.max_attempts.max(1);
-        let timeout_override = Some(self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT));
+        let download_timeout = self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT);
+        let stall_timeout = self.config.timeout;
 
         let is_probe = self.circuit_breaker.allow_request("GcsObjectStore")?;
         let cb_guard = BreakerProbeGuard::new(&self.circuit_breaker, is_probe);
-        let op_deadline = operation_retry_deadline(self.config.timeout, timeout_override);
+        let op_deadline = operation_retry_deadline(self.config.timeout, None);
+        let download_deadline =
+            operation_retry_deadline(self.config.timeout, Some(download_timeout));
 
         let is_refreshable = !matches!(self.config.auth, GcsAuth::BearerToken(_));
         let mut auth_refreshed = false;
@@ -9886,23 +10235,18 @@ impl GcsObjectStore {
                 let mut req = client
                     .request(reqwest::Method::GET, &url_cl)
                     .header("authorization", auth_hdr);
-                if let Some(t) = timeout_override {
-                    req = req.timeout(t);
-                }
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let retryable = is_retryable_reqwest_error(&e);
-                        return Err((
-                            retryable,
-                            StorageError::ObjectStore {
-                                backend: "GcsObjectStore",
-                                detail: format!("GCS HTTP request failed: {}", e.without_url()),
-                            },
-                        ));
-                    }
-                };
-                stream_reqwest_response_to_path(resp, &dest_owned, "GcsObjectStore", "").await
+                req = req.timeout(download_timeout);
+                let resp =
+                    send_streaming_get(req, stall_timeout, "GcsObjectStore", "GCS HTTP request")
+                        .await?;
+                stream_reqwest_response_to_path(
+                    resp,
+                    &dest_owned,
+                    "GcsObjectStore",
+                    "",
+                    stall_timeout,
+                )
+                .await
             });
 
             match send_res {
@@ -9959,10 +10303,12 @@ impl GcsObjectStore {
                     }
                     return Ok((status, headers, outcome));
                 }
-                Err((retryable, err)) => {
+                Err(StreamGetError { retryable, broke_mid_stream, err }) => {
+                    let retry_deadline =
+                        if broke_mid_stream { download_deadline } else { op_deadline };
                     if attempt + 1 < max_attempts
                         && retryable
-                        && std::time::Instant::now() < op_deadline
+                        && std::time::Instant::now() < retry_deadline
                     {
                         let delay = compute_retry_backoff(
                             attempt,
@@ -9971,7 +10317,7 @@ impl GcsObjectStore {
                             None,
                         );
                         let remaining =
-                            op_deadline.saturating_duration_since(std::time::Instant::now());
+                            retry_deadline.saturating_duration_since(std::time::Instant::now());
                         if !remaining.is_zero() {
                             let sleep_for = delay.min(remaining);
                             tracing::warn!(
@@ -11790,10 +12136,13 @@ impl AzureBlobObjectStore {
         let (canonical_path, full_url) = self.build_target(Some(blob_full_key), &[]);
         let max_attempts = self.config.max_attempts.max(1);
         let throttle_max_attempts = max_attempts.max(AZURE_THROTTLE_MIN_ATTEMPTS);
-        let timeout_override = Some(self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT));
+        let download_timeout = self.config.timeout.max(LARGE_UPLOAD_MIN_TIMEOUT);
+        let stall_timeout = self.config.timeout;
         let is_probe = self.circuit_breaker.allow_request("AzureBlobObjectStore")?;
         let cb_guard = BreakerProbeGuard::new(&self.circuit_breaker, is_probe);
-        let op_deadline = operation_retry_deadline(self.config.timeout, timeout_override);
+        let op_deadline = operation_retry_deadline(self.config.timeout, None);
+        let download_deadline =
+            operation_retry_deadline(self.config.timeout, Some(download_timeout));
         let is_refreshable = matches!(
             self.config.auth,
             AzureAuth::ManagedIdentity { .. } | AzureAuth::WorkloadIdentity { .. }
@@ -11863,37 +12212,23 @@ impl AzureBlobObjectStore {
 
             let send_res = run_s3_async(async move {
                 let mut req = client.request(reqwest::Method::GET, &full_url_cl);
-                if let Some(t) = timeout_override {
-                    req = req.timeout(t);
-                }
+                req = req.timeout(download_timeout);
                 if let Some(auth) = auth_header {
                     req = req.header("authorization", auth);
                 }
                 for (k, v) in xms_owned {
                     req = req.header(k, v);
                 }
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let retryable = is_retryable_reqwest_error(&e);
-                        return Err((
-                            retryable,
-                            StorageError::ObjectStore {
-                                backend: "AzureBlobObjectStore",
-                                detail: format!(
-                                    "Azure Blob HTTP request to {safe_path_for_err} failed: {}",
-                                    e.without_url()
-                                ),
-                            },
-                        ));
-                    }
-                };
+                let resp =
+                    send_streaming_get(req, stall_timeout, "AzureBlobObjectStore", &format!("Azure Blob HTTP request to {safe_path_for_err}"))
+                        .await?;
                 let err_suffix = format!(" for {safe_path_for_err}");
                 stream_reqwest_response_to_path(
                     resp,
                     &dest_owned,
                     "AzureBlobObjectStore",
                     &err_suffix,
+                    stall_timeout,
                 )
                 .await
             });
@@ -11966,10 +12301,12 @@ impl AzureBlobObjectStore {
                     }
                     return Ok((status, headers, outcome));
                 }
-                Err((retryable, err)) => {
+                Err(StreamGetError { retryable, broke_mid_stream, err }) => {
+                    let retry_deadline =
+                        if broke_mid_stream { download_deadline } else { op_deadline };
                     if attempt + 1 < max_attempts
                         && retryable
-                        && std::time::Instant::now() < op_deadline
+                        && std::time::Instant::now() < retry_deadline
                     {
                         let delay = compute_retry_backoff(
                             attempt,
@@ -11978,7 +12315,7 @@ impl AzureBlobObjectStore {
                             None,
                         );
                         let remaining =
-                            op_deadline.saturating_duration_since(std::time::Instant::now());
+                            retry_deadline.saturating_duration_since(std::time::Instant::now());
                         if !remaining.is_zero() {
                             let sleep_for = delay.min(remaining);
                             tracing::warn!(
@@ -17055,6 +17392,142 @@ mod tests {
         assert!(probe_local.enabled && probe_local.reachable);
     }
 
+    fn oci_lookup(
+        overrides: &[(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<String> {
+        let mut env = HashMap::from([
+            ("NANO_COLD_TIER_PROVIDER", "oci"),
+            ("NANO_COLD_TIER_OCI_NAMESPACE", "axexamplens"),
+            ("NANO_COLD_TIER_REGION", "us-ashburn-1"),
+            ("NANO_COLD_TIER_BUCKET", "nano-cold"),
+            ("NANO_COLD_TIER_ACCESS_KEY_ID", "OCI_KEY"),
+            ("NANO_COLD_TIER_SECRET_ACCESS_KEY", "TOP_SECRET_OCI_KEY"),
+        ]);
+        env.extend(overrides.iter().copied());
+        move |k| env.get(k).map(|v| (*v).to_string())
+    }
+
+    #[test]
+    fn oci_namespace_and_region_build_the_endpoint() {
+        for alias in ["oci", "oracle", "ORACLE-CLOUD", "oracle_cloud"] {
+            assert_eq!(ColdTierProvider::parse(alias).unwrap(), ColdTierProvider::Oci);
+        }
+        assert_eq!(
+            ColdTierProvider::from_uri_scheme("oci://nano-cold/x"),
+            Some(ColdTierProvider::Oci)
+        );
+        assert!(ColdTierProvider::Oci.is_s3_compat());
+
+        let cfg = ColdTierConfig::from_lookup(oci_lookup(&[])).unwrap();
+        assert_eq!(
+            cfg.effective_endpoint().as_deref(),
+            Some("https://axexamplens.compat.objectstorage.us-ashburn-1.oraclecloud.com")
+        );
+        assert_eq!(cfg.region, "us-ashburn-1");
+        assert!(cfg.path_style);
+        assert_eq!(cfg.object_uri("a.seg"), "oci://nano-cold/a.seg");
+        assert!(cfg.build_object_store().unwrap().is_some());
+        assert!(!format!("{cfg:?}").contains("TOP_SECRET_OCI_KEY"));
+
+        let preset =
+            ColdTierConfig::oci("AxExampleNS", "us-ashburn-1", "nano-cold", "k", "s").unwrap();
+        assert_eq!(preset.endpoint, cfg.endpoint);
+        preset.validate().unwrap();
+
+        // `oci://` alone selects the provider, bucket and prefix.
+        let from_uri = ColdTierConfig::from_lookup(oci_lookup(&[
+            ("NANO_COLD_TIER_PROVIDER", ""),
+            ("NANO_COLD_TIER_BUCKET", ""),
+            ("NANO_COLD_TIER_URI", "oci://lake/prod/ocsf"),
+        ]))
+        .unwrap();
+        assert_eq!(from_uri.provider, ColdTierProvider::Oci);
+        assert_eq!(from_uri.bucket.as_deref(), Some("lake"));
+        assert_eq!(from_uri.prefix, "prod/ocsf");
+    }
+
+    #[test]
+    fn oci_accepts_an_explicit_endpoint_and_takes_the_region_from_it() {
+        for endpoint in [
+            "https://axexamplens.compat.objectstorage.eu-frankfurt-1.oraclecloud.com",
+            "https://axexamplens.compat.objectstorage.eu-frankfurt-1.oci.customer-oci.com",
+        ] {
+            let cfg = ColdTierConfig::from_lookup(oci_lookup(&[
+                ("NANO_COLD_TIER_ENDPOINT", endpoint),
+                ("NANO_COLD_TIER_REGION", ""),
+            ]))
+            .unwrap();
+            assert_eq!(cfg.endpoint.as_deref(), Some(endpoint));
+            assert_eq!(cfg.region, "eu-frankfurt-1");
+        }
+    }
+
+    #[test]
+    fn oci_refuses_unsafe_or_contradictory_settings() {
+        let refused: &[(&[(&'static str, &'static str)], &str)] = &[
+            (&[("NANO_COLD_TIER_OCI_NAMESPACE", "")], "NANO_COLD_TIER_OCI_NAMESPACE"),
+            (&[("NANO_COLD_TIER_REGION", "")], "us-ashburn-1"),
+            (&[("NANO_COLD_TIER_REGION", "iad")], "us-ashburn-1"),
+            (&[("NANO_COLD_TIER_REGION", "us-east-1")], "us-ashburn-1"),
+            (&[("NANO_COLD_TIER_REGION", "us-ashburn-1.evil.example")], "us-ashburn-1"),
+            (&[("NANO_COLD_TIER_OCI_NAMESPACE", "evil.example/")], "oci os ns get"),
+            (&[("NANO_COLD_TIER_OCI_NAMESPACE", "user@evil")], "oci os ns get"),
+            (&[("NANO_COLD_TIER_BUCKET", "")], "NANO_COLD_TIER_BUCKET"),
+            (&[("NANO_COLD_TIER_SECRET_ACCESS_KEY", "")], "Customer Secret Key"),
+            (&[("NANO_COLD_TIER_PATH_STYLE", "false")], "path-style"),
+            (&[("NANO_COLD_TIER_SSE", "AES256")], "Vault key"),
+            (&[("NANO_COLD_TIER_KMS_KEY_ID", "ocid1.key.oc1..x")], "Vault key"),
+            // The multi-VM Compose default, with and without a namespace.
+            (&[("NANO_COLD_TIER_ENDPOINT", "http://rustfs:9000")], "NANO_COLD_TIER_ENDPOINT"),
+            (
+                &[
+                    ("NANO_COLD_TIER_ENDPOINT", "http://rustfs:9000"),
+                    ("NANO_COLD_TIER_OCI_NAMESPACE", ""),
+                ],
+                "https://",
+            ),
+            // Endpoint and namespace / region disagree.
+            (
+                &[(
+                    "NANO_COLD_TIER_ENDPOINT",
+                    "https://other.compat.objectstorage.us-ashburn-1.oraclecloud.com",
+                )],
+                "NANO_COLD_TIER_OCI_NAMESPACE",
+            ),
+            (
+                &[(
+                    "NANO_COLD_TIER_ENDPOINT",
+                    "https://axexamplens.compat.objectstorage.us-phoenix-1.oraclecloud.com",
+                )],
+                "does not match the endpoint region",
+            ),
+        ];
+        for (overrides, expected) in refused {
+            let err = ColdTierConfig::from_lookup(oci_lookup(overrides))
+                .map(|cfg| cfg.endpoint)
+                .expect_err(&format!("{overrides:?} must be refused"))
+                .to_string();
+            assert!(err.contains(expected), "{overrides:?}: {err}");
+            assert!(!err.contains("TOP_SECRET_OCI_KEY"));
+        }
+    }
+
+    #[test]
+    fn oci_buckets_are_never_created_automatically() {
+        for domain in ["oraclecloud.com", "oci.customer-oci.com"] {
+            let cfg = S3Config::new(
+                format!("https://ns.compat.objectstorage.us-ashburn-1.{domain}"),
+                "nano-cold",
+                "us-ashburn-1",
+                "k",
+                "s",
+            )
+            .with_auto_create_bucket(true);
+            let err = S3CompatObjectStore::new(cfg).unwrap_err().to_string();
+            assert!(err.contains("auto_create_bucket"), "{err}");
+        }
+    }
+
     #[test]
     fn test_rustfs_loopback_path_style_put_head_get_delete_and_probe() {
         use axum::body::Bytes;
@@ -21268,6 +21741,70 @@ mod tests {
         assert_eq!(sha_s3, expected_sha);
         assert_eq!(fs::read(&dest_s3).unwrap(), payload);
         let _ = shutdown_tx.send(());
+    }
+
+    /// NAN-6479: a streaming download gives up after the request timeout when the endpoint is
+    /// silent, before the headers or in the middle of the body, but a body that keeps arriving may
+    /// take longer than that timeout.
+    #[test]
+    fn streaming_download_bounds_silence_not_the_whole_transfer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const CHUNKS: usize = 8;
+        let (addr, _server) = run_s3_async(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                while let Ok((mut tcp, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut req = vec![0u8; 8 * 1024];
+                        let n = tcp.read(&mut req).await.unwrap_or(0);
+                        let line = String::from_utf8_lossy(&req[..n]).to_string();
+                        if line.contains("/mute") {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            return;
+                        }
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            CHUNKS * 1024
+                        );
+                        let _ = tcp.write_all(head.as_bytes()).await;
+                        for i in 0..CHUNKS {
+                            if line.contains("/stall") && i == 2 {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                return;
+                            }
+                            let _ = tcp.write_all(&[7u8; 1024]).await;
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                    });
+                }
+            });
+            (addr, server)
+        });
+
+        let mut cfg = S3Config::new(format!("http://{addr}"), "b", "us-east-1", "AK", "SK")
+            .with_path_style(true);
+        cfg.timeout = Duration::from_millis(1_500);
+        cfg.max_attempts = 1;
+        let s3 = S3CompatObjectStore::new(cfg).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 8 chunks, one each 300 ms: 2.4 s in all, longer than the timeout.
+        let slow = tmp.path().join("slow.seg");
+        let t0 = std::time::Instant::now();
+        let (n, _) = s3.download_to_path("slow.seg", &slow).unwrap();
+        assert_eq!(n, (CHUNKS * 1024) as u64);
+        assert!(t0.elapsed() > Duration::from_millis(1_500), "the body must outlast the timeout");
+
+        for key in ["mute.seg", "stall.seg"] {
+            let dest = tmp.path().join(key);
+            let t0 = std::time::Instant::now();
+            let err = s3.download_to_path(key, &dest).unwrap_err();
+            assert!(t0.elapsed() < Duration::from_secs(30), "{key} held the caller {:?}", t0.elapsed());
+            assert!(err.to_string().contains("within 1.5s"), "{key}: {err}");
+            assert!(!dest.exists(), "{key}: a partial file was left behind");
+        }
     }
 
     #[test]

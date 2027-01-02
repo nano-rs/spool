@@ -1,6 +1,6 @@
 [package]
 name = "nano-spool"
-version = "2.7.7"
+version = "2.7.10"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/nano-rs/spool"
@@ -15,7 +15,7 @@ duckdb = { version = "1.20001.0", features = ["bundled", "vtab-arrow", "appender
 # Native Pure-Rust Cold-Tier Parquet reader (T3.3 — matches workspace arrow 60.2.0, zero DuckDB spin-up)
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd", "snap", "flate2", "flate2-zlib-rs", "lz4"] }
 
-# Native VRL compiler/runtime (matches nanosiem-core v2.0.36 for 100% parity with ../parsers/parsers-ocsf)
+# Native VRL compiler/runtime (matches nanosiem-core v2.0.36 for 100% parity with deploy/parsers-ocsf)
 vrl = { version = "0.38", default-features = false, features = ["compiler", "stdlib", "datadog"] }
 convert_case = "0.12"
 
@@ -64,10 +64,12 @@ rand = "0.8"
 tempfile = "3.15"
 nom = "8.0"
 rayon = "1.10"
+# Deep `eval` trees continue on a new stack segment instead of overflowing a small thread.
+stacker = "0.1.23"
 maxminddb = { version = "0.30", features = ["mmap"] }
 
 # Autonomous OCSF 1.10.0 CEGIS parser compiler & 5-Gate verifier (NAN-6021)
-ocsf-forge = { git = "https://github.com/nano-rs/etch.git", tag = "v2.7.7" }
+ocsf-forge = { git = "https://github.com/nano-rs/etch.git", tag = "v2.7.10" }
 # OTLP/HTTP protobuf decode (`application/x-protobuf`, NAN-6079; already vendored in workspace Cargo.lock)
 opentelemetry-proto = { version = "0.27", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "metrics"] }
 prost = "0.13"
@@ -97,6 +99,7 @@ tikv-jemallocator = { version = "0.7", features = ["stats"] }
 cc = "1"
 
 [dev-dependencies]
+nanosiem-test-db = { path = "vendor/nanosiem-test-db" }
 hyper = { version = "1", features = ["http2", "server", "client"] }
 
 [patch.crates-io]

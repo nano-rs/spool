@@ -10922,12 +10922,28 @@ parser_vrl: |
 
     #[tokio::test]
     async fn astra_r2_p1_01_pg_control_plane_sync_scalar_match_values_never_wedges_readyz_and_warm_fresh_converge_to_lkg() {
-        let Ok(pg_url) = std::env::var("ASTRA_R2_PG_URL") else {
+        // Load monorepo open migrations at runtime so standalone `nano-rs/spool`
+        // (which does not ship `../migrations/postgres`) compiles with `--all-targets`.
+        // Match NAN-6291 fail-closed sentinel: skip only in standalone checkouts
+        // (no sibling `nanosiem-core/Cargo.toml`), never silently in a broken monorepo.
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let migrations_dir = manifest_dir.join("../migrations/postgres");
+        if !migrations_dir.is_dir() && !manifest_dir.join("../nanosiem-core/Cargo.toml").is_file() {
+            return;
+        }
+        let Ok(test_db) = nanosiem_test_db::PgDatabase::create("bridge").await else {
             return;
         };
+        let pg_url = test_db.url.clone();
         let pool = sqlx::PgPool::connect(&pg_url)
             .await
-            .expect("connect ASTRA_R2_PG_URL");
+            .expect("connect test Postgres");
+        sqlx::migrate::Migrator::new(migrations_dir)
+            .await
+            .expect("load open migrations")
+            .run(&pool)
+            .await
+            .expect("apply open migrations");
         let tenant = "tenant-p101-sync";
         let sample = r#"{"timestamp":"2026-12-01T00:00:00Z","src_ip":"192.0.2.55","dst_ip":"198.51.100.55","action":"allow","proto":"tcp"}"#;
         let fp = structural_fingerprint(sample);
